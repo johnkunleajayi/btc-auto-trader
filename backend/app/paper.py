@@ -1,0 +1,308 @@
+from collections.abc import Callable
+from datetime import UTC, datetime
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
+
+from sqlalchemy import func, select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
+from .config import PILOT_CAPITAL, POSITION_LIMIT, SCHEDULE_SECONDS, TARGET_PERCENT, Settings
+from .exchange import Level, MarketDataError, OrderBook
+from .models import Order, PaperFill, PaperSchedule, PaperState, Position, Trade
+
+ZERO = Decimal("0")
+KOBO = Decimal("0.01")
+SATOSHI = Decimal("0.00000001")
+PRICE_PRECISION = Decimal("0.0000000001")
+ACTIVE = ("pending", "open", "closing")
+
+
+def cash(value: Decimal, rounding: str = ROUND_DOWN) -> Decimal:
+    return value.quantize(KOBO, rounding=rounding)
+
+
+def recovery_signal(prices: list[Decimal], dip: Decimal, recovery: Decimal) -> bool:
+    peak = prices[0]
+    low = None
+    for price in prices[1:-1]:
+        peak = max(peak, price)
+        if low is None and price <= peak * (1 - dip):
+            low = price
+        if low is not None:
+            low = min(low, price)
+    return low is not None and prices[-1] >= low * (1 + recovery)
+
+
+def buy_fill(asks: tuple[Level, ...], gross_limit: Decimal) -> tuple[Decimal, Decimal] | None:
+    quantity = cost = ZERO
+    for price, available in asks:
+        remaining = gross_limit - cost
+        take = min(available, remaining / price).quantize(SATOSHI, rounding=ROUND_DOWN)
+        quantity += take
+        cost += take * price
+        if gross_limit - cost < price * SATOSHI:
+            return (quantity, cost) if cash(cost, ROUND_UP) > 0 and quantity > 0 else None
+    return None
+
+
+class PaperLedger:
+    def __init__(self, engine: Engine, settings: Settings, clock=lambda: datetime.now(UTC)):
+        self.engine = engine
+        self.settings = settings
+        self.clock = clock
+
+    def _locked_state(self, session: Session) -> PaperState:
+        if self.engine.dialect.name == "postgresql":
+            session.execute(text("SET LOCAL statement_timeout = '8s'"))
+            session.execute(text("SET LOCAL lock_timeout = '5s'"))
+        session.execute(text(
+            "INSERT INTO paper_state (id, last_timestamp_ms, samples) VALUES (1, 0, '[]') "
+            "ON CONFLICT (id) DO NOTHING"
+        ))
+        return session.scalars(select(PaperState).where(PaperState.id == 1).with_for_update()).one()
+
+    def interrupt(self) -> None:
+        with Session(self.engine) as session, session.begin():
+            self._locked_state(session).samples = []
+
+    def tick(self, book: OrderBook) -> bool:
+        with Session(self.engine) as session, session.begin():
+            state = self._locked_state(session)
+            gap_ms = (2 * self.settings.lookback_poll_seconds + 5) * 1000
+            return self._apply_book(session, state, book, gap_ms, self.settings.trading_capital_ngn)
+
+    def scheduled_tick(self, slot: int, fetch_book: Callable[[], OrderBook]) -> str:
+        # Lock before fetching so concurrent deliveries cannot run the cycle in parallel.
+        with Session(self.engine) as session, session.begin():
+            state = self._locked_state(session)
+            schedule = session.get(PaperSchedule, state.id)
+            if schedule is not None and slot <= schedule.last_slot:
+                return "duplicate_or_old"
+            if not 0 <= self.clock().timestamp() - slot < 2 * SCHEDULE_SECONDS:
+                return "expired"
+            if state.capital_ngn is not None and state.capital_ngn != PILOT_CAPITAL:
+                return "capital_mismatch"
+            if schedule is None or slot - schedule.last_slot > SCHEDULE_SECONDS:
+                state.samples = []
+            if schedule is None:
+                schedule = PaperSchedule(id=state.id, result="market_unavailable")
+                session.add(schedule)
+            schedule.last_slot = slot
+            try:
+                book = fetch_book()
+            except MarketDataError:
+                book = None
+            checked_at = self.clock()
+            if (book is None or not book.fresh(checked_at, self.settings.max_quote_age_seconds)
+                    or book.timestamp_ms <= state.last_timestamp_ms):
+                state.samples = []
+                schedule.result = "market_unavailable"
+                return schedule.result
+
+            accepted = self._apply_book(
+                session, state, book, 2 * SCHEDULE_SECONDS * 1000, PILOT_CAPITAL,
+            )
+            schedule.checked_at_ms = int(checked_at.timestamp() * 1000)
+            schedule.quote = {
+                "as_of": book.time.isoformat(),
+                "mid_ngn": format(book.midpoint, ".2f"),
+                "bid_ngn": format(book.bids[0][0], ".2f"),
+                "ask_ngn": format(book.asks[0][0], ".2f"),
+                "spread_ngn": format(book.spread, ".2f"),
+            }
+            schedule.result = "processed" if accepted else "unsuitable_market"
+            return schedule.result
+
+    def _apply_book(self, session, state, book, gap_ms, capital) -> bool:
+        if not book.fresh(self.clock(), self.settings.max_quote_age_seconds):
+            state.samples = []
+            return False
+        if book.timestamp_ms <= state.last_timestamp_ms:
+            return False
+        samples = state.samples
+        if book.timestamp_ms - state.last_timestamp_ms > gap_ms:
+            samples = []
+        state.last_timestamp_ms = book.timestamp_ms
+        if book.spread * 100 > book.midpoint * self.settings.max_spread_percent:
+            state.samples = []
+            return False
+
+        cutoff = book.timestamp_ms - self.settings.lookback_minutes * 60_000
+        samples = [sample for sample in samples if sample[0] >= cutoff]
+        current = [book.timestamp_ms, str(book.midpoint)]
+        samples.append(current)
+        signal = recovery_signal(
+            [Decimal(sample[1]) for sample in samples],
+            self.settings.dip_percent / 100, self.settings.recovery_percent / 100,
+        )
+        state.samples = [current] if signal else samples
+        if state.capital_ngn is None and capital > 0:
+            state.capital_ngn = capital
+
+        active = list(session.scalars(
+            select(Position).where(Position.state.in_(ACTIVE)).order_by(Position.slot)
+        ))
+        fee_rate = self.settings.paper_fee_percent / 100
+        bids = list(book.bids)
+        for position in active:
+            if position.state == "open":
+                self._sell(session, book, position, bids, fee_rate)
+        if signal and state.capital_ngn:
+            self._buy(session, book, state.capital_ngn, active, fee_rate)
+        return True
+
+    def _record_fill(self, session, book, position, side, quantity, gross, average, fee):
+        order = Order(
+            position_id=position.id, client_order_id=f"paper-{position.id}-{side}",
+            side=side, state="filled", requested_quote_ngn=position.budget_ngn if side == "buy" else None,
+            requested_btc=quantity if side == "sell" else None, filled_btc=quantity,
+            filled_quote_ngn=gross, average_fill_price_ngn=average, fee_amount=fee,
+            fee_currency="NGN", fee_value_ngn=fee, created_at=book.time, updated_at=book.time,
+        )
+        session.add(order)
+        session.flush()
+        session.add(PaperFill(
+            order_id=order.id, timestamp_ms=book.timestamp_ms, best_bid_ngn=book.bids[0][0],
+            best_ask_ngn=book.asks[0][0], spread_ngn=book.spread,
+        ))
+
+    def _buy(self, session, book, capital, active, fee_rate):
+        used = {position.slot for position in active if position.state in ACTIVE}
+        slot = next((slot for slot in range(1, POSITION_LIMIT + 1) if slot not in used), None)
+        if slot is None:
+            return
+        budget = cash(capital / POSITION_LIMIT)
+        profit = session.scalar(select(func.coalesce(func.sum(Trade.net_profit_ngn), 0)))
+        available = capital + profit - sum(position.reserved_ngn for position in active)
+        if budget <= 0 or available < budget:
+            return
+        gross_limit = cash(budget / (1 + fee_rate))
+        ask_limit = book.bids[0][0] + book.midpoint * self.settings.max_spread_percent / 100
+        eligible_asks = tuple(level for level in book.asks if level[0] <= ask_limit)
+        fill = buy_fill(eligible_asks, gross_limit)
+        if fill is None:
+            return
+        quantity, raw_cost = fill
+        gross = cash(raw_cost, ROUND_UP)
+        fee = cash(gross * fee_rate, ROUND_UP)
+        if gross + fee > budget:
+            return
+        average = (raw_cost / quantity).quantize(PRICE_PRECISION)
+        target = (raw_cost / quantity * (1 + TARGET_PERCENT / 100)).quantize(
+            PRICE_PRECISION, rounding=ROUND_UP,
+        )
+        position = Position(
+            slot=slot, state="open", budget_ngn=budget, reserved_ngn=gross + fee,
+            quantity_btc=quantity, average_entry_ngn=average, target_price_ngn=target, created_at=book.time,
+        )
+        session.add(position)
+        session.flush()
+        self._record_fill(session, book, position, "buy", quantity, gross, average, fee)
+
+    def _sell(self, session, book, position, bids, fee_rate):
+        quantity = position.quantity_btc
+        remaining, raw_proceeds = quantity, ZERO
+        consumed = []
+        for index, (price, volume) in enumerate(bids):
+            if price < position.target_price_ngn:
+                break
+            take = min(remaining, volume.quantize(SATOSHI, rounding=ROUND_DOWN))
+            raw_proceeds += price * take
+            remaining -= take
+            consumed.append((index, price, volume - take))
+            if remaining == 0:
+                break
+        if remaining > 0:
+            return
+        gross = cash(raw_proceeds)
+        fee = cash(gross * fee_rate, ROUND_UP)
+        profit = gross - fee - position.reserved_ngn
+        if profit < 0:
+            return
+        buy = session.scalars(select(Order).where(
+            Order.client_order_id == f"paper-{position.id}-buy"
+        )).one()
+        for index, price, volume in consumed:
+            bids[index] = (price, volume)
+        self._record_fill(
+            session, book, position, "sell", quantity, gross,
+            (raw_proceeds / quantity).quantize(PRICE_PRECISION), fee,
+        )
+        session.add(Trade(
+            position_id=position.id, quantity_btc=quantity, entry_cost_ngn=buy.filled_quote_ngn,
+            exit_proceeds_ngn=gross, entry_fees_ngn=buy.fee_amount, exit_fees_ngn=fee,
+            net_profit_ngn=profit, closed_at=book.time,
+        ))
+        position.state = "closed"
+        position.reserved_ngn = ZERO
+        position.closed_at = book.time
+
+    def dashboard(self) -> dict:
+        with Session(self.engine) as session, session.begin():
+            if self.engine.dialect.name == "postgresql":
+                session.execute(text("SET LOCAL statement_timeout = '8s'"))
+            state = session.scalars(
+                select(PaperState).where(PaperState.id == 1).with_for_update(read=True)
+            ).first()
+            capital = PILOT_CAPITAL if self.settings.scheduled else self.settings.trading_capital_ngn
+            schedule = session.get(PaperSchedule, 1) if self.settings.scheduled else None
+            if state is not None and state.capital_ngn is not None:
+                capital = state.capital_ngn
+            positions = list(session.scalars(
+                select(Position).where(Position.state.in_(ACTIVE)).order_by(Position.slot)
+            ))
+            profit = session.scalar(select(func.coalesce(func.sum(Trade.net_profit_ngn), 0)))
+            reserved = sum((position.reserved_ngn for position in positions), ZERO)
+            rows = session.execute(
+                select(Trade, Position, Order, PaperFill)
+                .join(Position, Position.id == Trade.position_id)
+                .join(Order, (Order.position_id == Position.id) & (Order.side == "sell"))
+                .join(PaperFill, PaperFill.order_id == Order.id)
+                .order_by(Trade.closed_at.desc(), Trade.id.desc()).limit(50)
+            )
+            return {
+                **(self._scheduled_status(schedule) if self.settings.scheduled else {}),
+                "capital_ngn": format(capital, ".2f"),
+                "position_budget_ngn": format(cash(capital / POSITION_LIMIT), ".2f"),
+                "cash_ngn": format(capital + profit - reserved, ".2f"),
+                "reserved_ngn": format(reserved, ".2f"),
+                "btc_balance": format(sum((p.quantity_btc for p in positions), ZERO), ".8f"),
+                "realized_profit_ngn": format(profit, ".2f"),
+                "open_positions": [
+                    {"slot": p.slot, "quantity_btc": format(p.quantity_btc, ".8f"),
+                     "entry_ngn": format(p.average_entry_ngn, ".2f") if p.average_entry_ngn else None,
+                     "target_ngn": format(p.target_price_ngn, ".2f") if p.target_price_ngn else None,
+                     "cost_ngn": format(p.reserved_ngn, ".2f"), "state": p.state}
+                    for p in positions
+                ],
+                "trades": [
+                    {"id": t.id, "slot": p.slot, "quantity_btc": format(t.quantity_btc, ".8f"),
+                     "entry_ngn": format(p.average_entry_ngn, ".2f"),
+                     "exit_ngn": format(o.average_fill_price_ngn, ".2f"),
+                     "fees_ngn": format(t.entry_fees_ngn + t.exit_fees_ngn, ".2f"),
+                     "exit_spread_ngn": format(f.spread_ngn, ".2f"),
+                     "profit_ngn": format(t.net_profit_ngn, ".2f"), "closed_at": t.closed_at.isoformat()}
+                    for t, p, o, f in rows
+                ],
+            }
+
+    def _scheduled_status(self, schedule: PaperSchedule | None) -> dict:
+        quote = schedule.quote if schedule and schedule.quote else {}
+        stale_after = self.settings.max_quote_age_seconds
+        fresh = bool(quote) and (
+            self.clock() - datetime.fromisoformat(quote["as_of"])
+        ).total_seconds() <= stale_after
+        result = schedule.result if schedule else None
+        return {
+            "engine": "waiting_for_market" if result in {"market_unavailable", "unsuitable_market"} else "scheduled",
+            "last_successful_check": (
+                datetime.fromtimestamp(schedule.checked_at_ms / 1000, UTC).isoformat()
+                if schedule and schedule.checked_at_ms is not None else None
+            ),
+            "quote": {
+                "status": "unavailable" if result == "market_unavailable" else
+                          ("fresh" if fresh else "stale") if quote else "connecting",
+                "stale_after_seconds": stale_after,
+                **quote,
+            },
+        }

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "functions": { "app/main.py": { "maxDuration": 30 } },
+  "schedules": {
+    "paper-trading": {
+      "schedule": "*/15 * * * *",
+      "timezone": "UTC",
+      "path": "/api/paper/tick",
+      "requestMethod": "POST"
+    }
+  }
+}
