@@ -1,12 +1,62 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, JSON, Numeric, String, func, text
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, JSON, Boolean, Numeric, String, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
     type_annotation_map = {Decimal: Numeric(28, 10), datetime: DateTime(timezone=True)}
+
+
+OWNER_ID = 1
+OWNER_EMAIL = "johnkunleajayi@gmail.com"
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (CheckConstraint("role IN ('owner', 'trader')"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    google_sub: Mapped[str | None] = mapped_column(String(255), unique=True)
+    role: Mapped[str] = mapped_column(String(12))
+    active: Mapped[bool] = mapped_column(Boolean, server_default="false")
+
+
+class LoginSession(Base):
+    __tablename__ = "login_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    expires_at: Mapped[int] = mapped_column(BigInteger, index=True)
+
+
+class TradingSettings(Base):
+    __tablename__ = "trading_settings"
+    __table_args__ = (
+        CheckConstraint("pullback_percent > 0 AND pullback_percent < 100"),
+        CheckConstraint("recovery_percent > 0 AND recovery_percent < 100"),
+        CheckConstraint("net_target_percent > 0 AND net_target_percent < 100"),
+    )
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    buying: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    selling: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    pullback_percent: Mapped[Decimal] = mapped_column(server_default="0.6")
+    recovery_percent: Mapped[Decimal] = mapped_column(server_default="0.2")
+    net_target_percent: Mapped[Decimal] = mapped_column(server_default="0.35")
+
+
+class SignalDecision(Base):
+    __tablename__ = "signal_decisions"
+    __table_args__ = (Index("signal_decisions_user_recent", "user_id", "id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    quote_timestamp_ms: Mapped[int] = mapped_column(BigInteger)
+    buying: Mapped[str] = mapped_column(String(40))
+    selling: Mapped[dict[str, str]] = mapped_column(JSON)
 
 
 class Position(Base):
@@ -16,13 +66,15 @@ class Position(Base):
         CheckConstraint("state IN ('pending', 'open', 'closing', 'closed', 'cancelled')"),
         CheckConstraint("budget_ngn > 0 AND reserved_ngn BETWEEN 0 AND budget_ngn"),
         Index(
-            "one_active_position_per_slot", "slot", unique=True,
+            "one_active_position_per_user_slot", "user_id", "slot", unique=True,
             postgresql_where=text("state IN ('pending', 'open', 'closing')"),
             sqlite_where=text("state IN ('pending', 'open', 'closing')"),
         ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    net_target_percent: Mapped[Decimal | None]
     slot: Mapped[int]
     state: Mapped[str] = mapped_column(String(12))
     budget_ngn: Mapped[Decimal]
@@ -82,7 +134,7 @@ class Trade(Base):
 class PaperState(Base):
     __tablename__ = "paper_state"
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     capital_ngn: Mapped[Decimal | None]
     last_timestamp_ms: Mapped[int] = mapped_column(BigInteger, default=0)
     samples: Mapped[list[list[int | str]]] = mapped_column(JSON, default=list)

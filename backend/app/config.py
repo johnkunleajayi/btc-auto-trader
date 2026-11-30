@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     paper_fee_percent: Decimal = Field(default=Decimal("0.25"), ge=0, lt=100, decimal_places=4)
     max_spread_percent: Decimal = Field(default=Decimal("2"), gt=0, lt=100)
     max_quote_age_seconds: int = Field(default=20, ge=1, le=60)
+    google_client_id: str = ""
+    google_client_secret: SecretStr = SecretStr("")
+    session_secret: SecretStr = SecretStr("")
     cron_secret: SecretStr = SecretStr("")
     database_url: SecretStr = SecretStr("")
     quidax_api_key: SecretStr = SecretStr("")

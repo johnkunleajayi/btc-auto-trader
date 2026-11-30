@@ -3,16 +3,23 @@ from datetime import UTC, datetime
 from hmac import compare_digest
 from threading import Thread
 
-from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel, StrictBool
+from typing import Literal
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from .config import PILOT_CAPITAL, POSITION_LIMIT, SCHEDULE_NAME, SCHEDULE_SECONDS, TARGET_PERCENT, Settings
+from .auth import OwnerAuth, digest
+from .config import PILOT_CAPITAL, POSITION_LIMIT, SCHEDULE_NAME, SCHEDULE_SECONDS, Settings
 from .db import database_engine
 from .exchange import BTC_NGN, QuidaxMarketData
 from .monitor import PaperMonitor
 from .paper import PaperLedger
+
+
+class ControlUpdate(BaseModel):
+    side: Literal['buying', 'selling']
+    enabled: StrictBool
 
 
 def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda: datetime.now(UTC)) -> FastAPI:
@@ -38,12 +45,26 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
             if engine is not None:
                 engine.dispose()
 
-    app = FastAPI(title="BTC Auto Trader", lifespan=lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=list({settings.frontend_origin, "http://127.0.0.1:5173"}),
-        allow_methods=["GET"],
-    )
+    app = FastAPI(title="BTC Auto Trader", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    auth = OwnerAuth(settings, engine)
+    app.include_router(auth.router())
+
+    @app.middleware("http")
+    async def disable_caching(request, call_next):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    @app.post("/api/controls")
+    def controls(request: Request, change: ControlUpdate):
+        user_id = auth.require(request, csrf=True)
+        try:
+            return PaperLedger(engine, settings, clock, user_id=user_id).set_control(change.side, change.enabled)
+        except PermissionError:
+            raise HTTPException(403, "Owner access required") from None
+        except SQLAlchemyError:
+            raise HTTPException(503, "Trading settings unavailable") from None
 
     @app.get("/api/health")
     def health():
@@ -83,16 +104,16 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
         return {"status": result}
 
     @app.get("/api/status")
-    def status(response: Response):
-        response.headers["Cache-Control"] = "no-store"
+    def status(request: Request):
+        user_id = auth.require(request)
+        account_ledger = PaperLedger(engine, settings, clock, user_id=user_id)
         capital = PILOT_CAPITAL if settings.scheduled else settings.trading_capital_ngn
         worker = monitor.worker
         account = {}
-        if ledger:
-            try:
-                account = ledger.dashboard()
-            except SQLAlchemyError:
-                worker = "database_unavailable"
+        try:
+            account = account_ledger.dashboard()
+        except SQLAlchemyError:
+            worker = "database_unavailable"
         return {
             "mode": settings.trading_mode,
             "scheduled": settings.scheduled,
@@ -102,10 +123,9 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
             "position_limit": POSITION_LIMIT,
             "capital_ngn": format(capital, ".2f"),
             "position_budget_ngn": format(capital / POSITION_LIMIT, ".2f") if settings.scheduled else format(settings.position_budget_ngn, ".2f"),
-            "dip_percent": str(settings.dip_percent),
-            "recovery_percent": str(settings.recovery_percent),
+            "csrf_token": digest("csrf:" + request.cookies[auth.session_cookie]),
+            "controls": {"buying": False, "selling": False},
             "lookback_minutes": settings.lookback_minutes,
-            "target_percent": str(TARGET_PERCENT),
             "fee_percent": str(settings.paper_fee_percent),
             "quote": monitor.market_status(),
             **account,

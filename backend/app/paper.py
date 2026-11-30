@@ -6,9 +6,9 @@ from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from .config import PILOT_CAPITAL, POSITION_LIMIT, SCHEDULE_SECONDS, TARGET_PERCENT, Settings
+from .config import PILOT_CAPITAL, POSITION_LIMIT, SCHEDULE_SECONDS, Settings
 from .exchange import Level, MarketDataError, OrderBook
-from .models import Order, PaperFill, PaperSchedule, PaperState, Position, Trade
+from .models import OWNER_ID, Order, PaperFill, PaperSchedule, PaperState, Position, SignalDecision, Trade, TradingSettings, User
 
 ZERO = Decimal("0")
 KOBO = Decimal("0.01")
@@ -46,20 +46,21 @@ def buy_fill(asks: tuple[Level, ...], gross_limit: Decimal) -> tuple[Decimal, De
 
 
 class PaperLedger:
-    def __init__(self, engine: Engine, settings: Settings, clock=lambda: datetime.now(UTC)):
+    def __init__(self, engine: Engine, settings: Settings, clock=lambda: datetime.now(UTC), *, user_id: int = OWNER_ID):
         self.engine = engine
         self.settings = settings
         self.clock = clock
+        self.user_id = user_id
 
     def _locked_state(self, session: Session) -> PaperState:
         if self.engine.dialect.name == "postgresql":
             session.execute(text("SET LOCAL statement_timeout = '8s'"))
             session.execute(text("SET LOCAL lock_timeout = '5s'"))
         session.execute(text(
-            "INSERT INTO paper_state (id, last_timestamp_ms, samples) VALUES (1, 0, '[]') "
+            "INSERT INTO paper_state (id, last_timestamp_ms, samples) VALUES (:user_id, 0, '[]') "
             "ON CONFLICT (id) DO NOTHING"
-        ))
-        return session.scalars(select(PaperState).where(PaperState.id == 1).with_for_update()).one()
+        ), {"user_id": self.user_id})
+        return session.scalars(select(PaperState).where(PaperState.id == self.user_id).with_for_update()).one()
 
     def interrupt(self) -> None:
         with Session(self.engine) as session, session.begin():
@@ -97,6 +98,7 @@ class PaperLedger:
                     or book.timestamp_ms <= state.last_timestamp_ms):
                 state.samples = []
                 schedule.result = "market_unavailable"
+                self._decision(session, None, "market_unavailable", {})
                 return schedule.result
 
             accepted = self._apply_book(
@@ -125,31 +127,75 @@ class PaperLedger:
         state.last_timestamp_ms = book.timestamp_ms
         if book.spread * 100 > book.midpoint * self.settings.max_spread_percent:
             state.samples = []
+            self._decision(session, book, "spread_too_wide", {})
             return False
 
         cutoff = book.timestamp_ms - self.settings.lookback_minutes * 60_000
         samples = [sample for sample in samples if sample[0] >= cutoff]
         current = [book.timestamp_ms, str(book.midpoint)]
         samples.append(current)
-        signal = recovery_signal(
-            [Decimal(sample[1]) for sample in samples],
-            self.settings.dip_percent / 100, self.settings.recovery_percent / 100,
-        )
-        state.samples = [current] if signal else samples
+        user = session.get(User, self.user_id)
+        controls = session.get(TradingSettings, self.user_id) if user and user.active else None
+        state.samples = samples
         if state.capital_ngn is None and capital > 0:
             state.capital_ngn = capital
 
-        active = list(session.scalars(
-            select(Position).where(Position.state.in_(ACTIVE)).order_by(Position.slot)
-        ))
+        active = list(session.scalars(select(Position).where(
+            Position.user_id == self.user_id, Position.state.in_(ACTIVE),
+        ).order_by(Position.slot)))
         fee_rate = self.settings.paper_fee_percent / 100
         bids = list(book.bids)
-        for position in active:
-            if position.state == "open":
+        selling = {
+            str(position.slot): (
                 self._sell(session, book, position, bids, fee_rate)
-        if signal and state.capital_ngn:
-            self._buy(session, book, state.capital_ngn, active, fee_rate)
+                if controls and controls.selling else "selling_stopped"
+            )
+            for position in active if position.state == "open"
+        }
+        buying = "buying_stopped"
+        if controls and controls.buying:
+            if len(samples) < 3:
+                buying = "insufficient_observations"
+            elif not recovery_signal(
+                [Decimal(sample[1]) for sample in samples],
+                controls.pullback_percent / 100, controls.recovery_percent / 100,
+            ):
+                buying = "awaiting_pullback_or_recovery"
+            elif book.spread / book.midpoint + 2 * fee_rate > Decimal("0.015"):
+                buying = "execution_cost_too_high"
+            else:
+                buying = self._buy(
+                    session, book, state.capital_ngn or ZERO, active, fee_rate,
+                    controls.net_target_percent,
+                )
+                if buying == "bought":
+                    state.samples = [current]
+        self._decision(session, book, buying, selling)
         return True
+
+    def _decision(self, session, book, buying, selling):
+        session.add(SignalDecision(
+            user_id=self.user_id,
+            quote_timestamp_ms=book.timestamp_ms if book else int(self.clock().timestamp() * 1000),
+            buying=buying, selling=selling,
+        ))
+
+    def set_control(self, side: str, enabled: bool) -> dict:
+        with Session(self.engine) as session, session.begin():
+            self._locked_state(session)
+            user = session.get(User, self.user_id)
+            if user is None or not user.active or user.role != "owner":
+                raise PermissionError
+            controls = session.get(TradingSettings, self.user_id)
+            if controls is None:
+                controls = TradingSettings(user_id=self.user_id, buying=False, selling=False)
+                session.add(controls)
+            setattr(controls, side, enabled)
+            return {"buying": controls.buying, "selling": controls.selling}
+
+    def _realized_profit(self, session):
+        return session.scalar(select(func.coalesce(func.sum(Trade.net_profit_ngn), 0))
+                              .join(Position).where(Position.user_id == self.user_id))
 
     def _record_fill(self, session, book, position, side, quantity, gross, average, fee):
         order = Order(
@@ -166,45 +212,56 @@ class PaperLedger:
             best_ask_ngn=book.asks[0][0], spread_ngn=book.spread,
         ))
 
-    def _buy(self, session, book, capital, active, fee_rate):
+    def _buy(self, session, book, capital, active, fee_rate, net_target_percent):
         used = {position.slot for position in active if position.state in ACTIVE}
         slot = next((slot for slot in range(1, POSITION_LIMIT + 1) if slot not in used), None)
         if slot is None:
-            return
+            return "all_slots_occupied"
         budget = cash(capital / POSITION_LIMIT)
-        profit = session.scalar(select(func.coalesce(func.sum(Trade.net_profit_ngn), 0)))
+        profit = self._realized_profit(session)
         available = capital + profit - sum(position.reserved_ngn for position in active)
         if budget <= 0 or available < budget:
-            return
+            return "insufficient_cash"
         gross_limit = cash(budget / (1 + fee_rate))
         ask_limit = book.bids[0][0] + book.midpoint * self.settings.max_spread_percent / 100
         eligible_asks = tuple(level for level in book.asks if level[0] <= ask_limit)
         fill = buy_fill(eligible_asks, gross_limit)
         if fill is None:
-            return
+            return "insufficient_ask_depth"
         quantity, raw_cost = fill
         gross = cash(raw_cost, ROUND_UP)
         fee = cash(gross * fee_rate, ROUND_UP)
         if gross + fee > budget:
-            return
+            return "insufficient_cash"
         average = (raw_cost / quantity).quantize(PRICE_PRECISION)
-        target = (raw_cost / quantity * (1 + TARGET_PERCENT / 100)).quantize(
+        net_required = gross + fee + cash((gross + fee) * net_target_percent / 100, ROUND_UP)
+        # One extra kobo covers rounding the exit fee upward.
+        target = ((net_required + KOBO) / ((1 - fee_rate) * quantity)).quantize(
             PRICE_PRECISION, rounding=ROUND_UP,
         )
         position = Position(
-            slot=slot, state="open", budget_ngn=budget, reserved_ngn=gross + fee,
+            user_id=self.user_id, net_target_percent=net_target_percent, slot=slot, state="open", budget_ngn=budget, reserved_ngn=gross + fee,
             quantity_btc=quantity, average_entry_ngn=average, target_price_ngn=target, created_at=book.time,
         )
         session.add(position)
         session.flush()
         self._record_fill(session, book, position, "buy", quantity, gross, average, fee)
+        return "bought"
 
     def _sell(self, session, book, position, bids, fee_rate):
         quantity = position.quantity_btc
         remaining, raw_proceeds = quantity, ZERO
+        floor = position.target_price_ngn
+        if position.net_target_percent is not None:
+            net_required = position.reserved_ngn + cash(
+                position.reserved_ngn * position.net_target_percent / 100, ROUND_UP,
+            )
+            floor = (net_required + KOBO) / ((1 - fee_rate) * quantity)
+        if bids[0][0] < floor:
+            return "below_exit_target"
         consumed = []
         for index, (price, volume) in enumerate(bids):
-            if price < position.target_price_ngn:
+            if price < floor:
                 break
             take = min(remaining, volume.quantize(SATOSHI, rounding=ROUND_DOWN))
             raw_proceeds += price * take
@@ -213,12 +270,13 @@ class PaperLedger:
             if remaining == 0:
                 break
         if remaining > 0:
-            return
+            return "insufficient_bid_depth"
         gross = cash(raw_proceeds)
         fee = cash(gross * fee_rate, ROUND_UP)
         profit = gross - fee - position.reserved_ngn
-        if profit < 0:
-            return
+        minimum = cash(position.reserved_ngn * (position.net_target_percent or ZERO) / 100, ROUND_UP)
+        if profit < minimum:
+            return "net_profit_below_target"
         buy = session.scalars(select(Order).where(
             Order.client_order_id == f"paper-{position.id}-buy"
         )).one()
@@ -236,31 +294,44 @@ class PaperLedger:
         position.state = "closed"
         position.reserved_ngn = ZERO
         position.closed_at = book.time
+        return "sold"
 
     def dashboard(self) -> dict:
         with Session(self.engine) as session, session.begin():
             if self.engine.dialect.name == "postgresql":
                 session.execute(text("SET LOCAL statement_timeout = '8s'"))
             state = session.scalars(
-                select(PaperState).where(PaperState.id == 1).with_for_update(read=True)
+                select(PaperState).where(PaperState.id == self.user_id).with_for_update(read=True)
             ).first()
             capital = PILOT_CAPITAL if self.settings.scheduled else self.settings.trading_capital_ngn
-            schedule = session.get(PaperSchedule, 1) if self.settings.scheduled else None
+            schedule = session.get(PaperSchedule, self.user_id) if self.settings.scheduled else None
             if state is not None and state.capital_ngn is not None:
                 capital = state.capital_ngn
             positions = list(session.scalars(
-                select(Position).where(Position.state.in_(ACTIVE)).order_by(Position.slot)
+                select(Position).where(Position.user_id == self.user_id, Position.state.in_(ACTIVE)).order_by(Position.slot)
             ))
-            profit = session.scalar(select(func.coalesce(func.sum(Trade.net_profit_ngn), 0)))
+            profit = self._realized_profit(session)
             reserved = sum((position.reserved_ngn for position in positions), ZERO)
             rows = session.execute(
                 select(Trade, Position, Order, PaperFill)
                 .join(Position, Position.id == Trade.position_id)
                 .join(Order, (Order.position_id == Position.id) & (Order.side == "sell"))
                 .join(PaperFill, PaperFill.order_id == Order.id)
+                .where(Position.user_id == self.user_id)
                 .order_by(Trade.closed_at.desc(), Trade.id.desc()).limit(50)
             )
+            controls = session.get(TradingSettings, self.user_id)
+            decision = session.scalar(select(SignalDecision).where(
+                SignalDecision.user_id == self.user_id,
+            ).order_by(SignalDecision.id.desc()).limit(1))
             return {
+                "controls": {"buying": bool(controls and controls.buying), "selling": bool(controls and controls.selling)},
+                "strategy": {
+                    "pullback_percent": format(controls.pullback_percent.normalize(), "f"),
+                    "recovery_percent": format(controls.recovery_percent.normalize(), "f"),
+                    "net_target_percent": format(controls.net_target_percent.normalize(), "f"),
+                } if controls else None,
+                "decision": {"buying": decision.buying, "selling": decision.selling} if decision else None,
                 **(self._scheduled_status(schedule) if self.settings.scheduled else {}),
                 "capital_ngn": format(capital, ".2f"),
                 "position_budget_ngn": format(cash(capital / POSITION_LIMIT), ".2f"),

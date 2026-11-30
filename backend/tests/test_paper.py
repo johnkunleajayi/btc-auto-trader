@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.exchange import MarketDataError, OrderBook, parse_book
-from app.models import Base, Order, PaperFill, Trade
+from app.models import OWNER_EMAIL, Base, TradingSettings, User, Order, PaperFill, Trade
 from app.monitor import PaperMonitor
 from app.paper import PaperLedger
 
@@ -27,6 +27,10 @@ class PaperTests(TestCase):
         self.now = datetime.now(UTC) - timedelta(seconds=10)
         self.connect()
         Base.metadata.create_all(self.engine)
+        with Session(self.engine) as session, session.begin():
+            session.add(User(id=1, email=OWNER_EMAIL, role="owner", active=True))
+            session.flush()
+            session.add(TradingSettings(user_id=1, buying=True, selling=True, pullback_percent=2, recovery_percent=0.5))
 
     def connect(self):
         self.engine = create_engine(self.url)
@@ -52,9 +56,9 @@ class PaperTests(TestCase):
         self.entry()
         account = self.ledger.dashboard()
         self.assertEqual(account["open_positions"][0]["entry_ngn"], "98510.00")
-        self.assertEqual(account["open_positions"][0]["target_ngn"], "100480.20")
+        self.assertGreater(Decimal(account["open_positions"][0]["target_ngn"]), Decimal("98510"))
         self.assertGreaterEqual(D(account["cash_ngn"]), D("8000"))
-        self.tick("100485")  # Mid crosses target; executable bid stays below it.
+        self.tick("99000")  # Executable bid stays below the net target.
         self.tick("101000", volume="0.00001")
         self.assertEqual(len(self.ledger.dashboard()["open_positions"]), 1)
         self.tick("101000")

@@ -39,10 +39,11 @@ type Status = {
   realized_profit_ngn?: string
   open_positions?: Position[]
   trades?: Trade[]
-  dip_percent: string
-  recovery_percent: string
+  csrf_token: string
+  controls: Record<'buying' | 'selling', boolean>
+  strategy?: { pullback_percent: string; recovery_percent: string; net_target_percent: string }
+  decision?: { buying: string; selling: Record<string, string> }
   lookback_minutes: number
-  target_percent: string
   fee_percent: string
   quote: {
     status: 'connecting' | 'fresh' | 'unavailable' | 'stale'
@@ -55,7 +56,6 @@ type Status = {
   }
 }
 
-const apiUrl = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
 const formatter = new Intl.NumberFormat('en-NG', {
   style: 'currency', currency: 'NGN', minimumFractionDigits: 2,
 })
@@ -91,6 +91,9 @@ function App() {
   const [status, setStatus] = useState<Status>()
   const [error, setError] = useState(false)
   const [attempt, setAttempt] = useState(0)
+  const [signedOut, setSignedOut] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [actionError, setActionError] = useState(false)
   const [now, setNow] = useState(Date.now)
 
   useEffect(() => {
@@ -102,12 +105,21 @@ function App() {
       controller = new AbortController()
       const timeout = window.setTimeout(() => controller.abort(), 12_000)
       try {
-        const response = await fetch(apiUrl + '/api/status', { signal: controller.signal })
+        const response = await fetch('/api/status', { signal: controller.signal, cache: 'no-store' })
+        if (response.status === 401 || response.status === 403) {
+          autoRefresh = false
+          if (!stopped) {
+            setStatus(undefined)
+            setSignedOut(true)
+          }
+          return
+        }
         if (!response.ok) throw new Error('Status request failed')
         const data: Status = await response.json()
         autoRefresh = !data.scheduled
         if (!stopped) {
           setNow(Date.now())
+          setSignedOut(false)
           setStatus(data)
           setError(false)
         }
@@ -139,6 +151,56 @@ function App() {
   const trades = status?.trades
   const positions = status?.open_positions
 
+  async function update(side?: 'buying' | 'selling') {
+    if (!status) return
+    setSaving(true)
+    setActionError(false)
+    try {
+      const response = await fetch(side ? '/api/controls' : '/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': status.csrf_token },
+        body: side ? JSON.stringify({ side, enabled: !status.controls[side] }) : undefined,
+      })
+      if (response.status === 401) {
+        setSignedOut(true)
+        setStatus(undefined)
+        return
+      }
+      if (!response.ok) throw new Error('Action failed')
+      if (side) {
+        const controls: Status['controls'] = await response.json()
+        setStatus(current => current && { ...current, controls })
+      } else {
+        setSignedOut(true)
+        setStatus(undefined)
+      }
+    } catch {
+      setActionError(true)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (!status || signedOut) {
+    const denied = new URLSearchParams(window.location.search).has('signin')
+    return (
+      <main className="mx-auto max-w-md px-5 py-20">
+        <section className="panel p-8">
+          <h1 className="text-2xl font-semibold">BTC Auto Trader</h1>
+          <p className="mt-3 text-sm text-(--muted)">
+            {denied ? 'Sign-in was denied. Use the authorized Google account.' :
+              error ? 'Dashboard unavailable.' : signedOut ? 'Sign in to the paper-trading dashboard.' : 'Checking sign-in…'}
+          </p>
+          {(signedOut || error) && (
+            <a className="mt-6 inline-block rounded-lg bg-(--accent) px-4 py-2 font-semibold text-black" href="/api/auth/google">
+              Sign in with Google
+            </a>
+          )}
+        </section>
+      </main>
+    )
+  }
+
   return (
     <>
       <header className="border-b border-(--line)">
@@ -147,6 +209,7 @@ function App() {
             <span className="grid size-9 place-items-center rounded-xl bg-(--accent) text-xl text-black" aria-hidden="true">₿</span>
             BTC Auto Trader
           </div>
+          <button type="button" className="ml-auto text-sm text-(--muted)" disabled={saving} onClick={() => void update()}>Sign out</button>
           <span className="rounded-full border border-[#614620] bg-[#312411] px-3 py-1 text-xs font-semibold text-(--accent)">Paper trading</span>
         </div>
       </header>
@@ -167,6 +230,26 @@ function App() {
             <button className="rounded-lg border border-(--line) px-3 py-2 hover:bg-white/10" onClick={() => setAttempt(attempt + 1)}>Retry connection</button>
           </div>
         )}
+
+        <section className="panel mb-5 p-5" aria-label="Trading controls">
+          <div className="flex flex-wrap gap-3">
+            {(['buying', 'selling'] as const).map(side => (
+              <button type="button" key={side} disabled={saving || error || status.engine === 'database_unavailable'}
+                className="rounded-lg border border-(--line) px-4 py-2 capitalize hover:bg-white/10 disabled:opacity-50"
+                onClick={() => void update(side)}>
+                {status.controls[side] ? 'Stop' : 'Start'} {side === 'buying' ? 'Buying' : 'Selling'}
+              </button>
+            ))}
+          </div>
+          {actionError && <p role="alert" className="mt-2 text-sm text-amber-300">Action failed. Refresh before trying again.</p>}
+          {status.decision && (
+            <p className="mt-3 text-sm text-(--muted)">
+              Last buying decision: {status.decision.buying.replaceAll('_', ' ')}
+              {Object.entries(status.decision.selling).map(([slot, decision]) =>
+                ' · Slot ' + slot + ': ' + decision.replaceAll('_', ' '))}
+            </p>
+          )}
+        </section>
 
         <section className="panel mb-5 flex flex-wrap items-end justify-between gap-5 p-5" aria-labelledby="market">
           <div>
@@ -234,9 +317,9 @@ function App() {
                 ['Starting paper capital', money(status?.capital_ngn)],
                 ['Budget per position', money(status?.position_budget_ngn)],
                 ['Lookback', status ? status.lookback_minutes + ' min' : '—'],
-                ['Required dip', percent(status?.dip_percent)],
-                ['Required recovery', percent(status?.recovery_percent)],
-                ['Target above entry', percent(status?.target_percent)],
+                ['Required pullback', percent(status.strategy?.pullback_percent)],
+                ['Required recovery', percent(status.strategy?.recovery_percent)],
+                ['Net target on new trades', percent(status.strategy?.net_target_percent)],
                 ['Simulated fee per side', percent(status?.fee_percent)],
               ].map(([label, value]) => (
                 <div className="flex justify-between gap-4 py-3" key={label}>

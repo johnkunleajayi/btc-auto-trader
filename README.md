@@ -27,23 +27,20 @@ npm ci
 npm run dev
 ```
 
-Open [the dashboard](http://127.0.0.1:5173). The [health endpoint](http://127.0.0.1:8000/api/health) checks API liveness. The dashboard refreshes every five seconds and shows the latest quote, paper account, positions and up to 50 recent trades.
+Open [the dashboard](http://127.0.0.1:5173). The [health endpoint](http://127.0.0.1:8000/api/health) checks API liveness. After sign-in, the local dashboard refreshes every five seconds and shows the latest quote, paper account, positions and up to 50 recent trades.
 
-## Paper execution
+## Paper execution and owner access
 
-- The worker polls the public [Quidax market API](https://docs.quidax.io/reference/introduction-markets) while FastAPI runs. It samples the best bid/ask midpoint and tracks a peak, a dip of at least 2% and a rebound of at least 0.5% from the trough within a rolling 60-minute window. Each recovery permits one entry. The rolling window persists across restarts and clears on a failed market poll or a sufficiently long gap.
-- Each slot has an equal budget from the starting capital, rounded down to the kobo. A buy walks executable asks, including the configured simulated fee in the budget. A sale uses bids at or above the individual position target of 2% over its volume-weighted entry. Fills require enough depth for the full order. For buys, only ask levels within the configured spread band are eligible. Sales require nonnegative realized profit after fees, and consuming one level reduces the volume available to other exits in the same poll.
-- The default simulated fee is 0.25% per side. BTC quantity rounds down to satoshis, buy debits and fees round up to kobo, and sell proceeds round down to kobo. The fee is a simulation setting. Spread is already reflected in execution prices. Available cash equals starting capital plus realized net profit minus capital tied up in positions.
-- The engine skips stale, invalid, crossed or excessively wide books. A PostgreSQL row lock serializes each transition with its order and trade records. A persisted book timestamp makes retries idempotent. There is no time-based liquidation or authenticated exchange request.
+The owner signs in with Google. Buying and selling controls are independent and start stopped. Schedules keep checking Quidax while signed out and while both sides are stopped. The 15-minute cadence can miss setups and exits between observations.
 
-## Vercel Hobby pilot
+The owner's five slots each reserve up to ₦20,000, including entry fees. The engine uses a 0.6% pullback and 0.2% recovery in the persisted recent midpoint observations, with a 60-minute lookback by default. It skips high round-trip execution costs and uses fresh ask and bid depth for fills. New positions target 0.35% net profit after rounded fees, and existing positions retain their stored price targets and avoid loss-making exits. The thresholds are stored in the owner's trading_settings row, and the ledger records decisions for each check.
 
-1. Stop any local poller using the target Neon ledger. Confirm the target is on Neon Free and has either no starting capital set or an existing ₦100,000 paper ledger. The pilot preserves existing positions and history. It refuses to trade against a ledger funded with a different amount.
-2. With the target Neon TLS connection string in the local, ignored .env, run `..\.venv\Scripts\python.exe -m app.db` from `backend`. The idempotent initializer adds the `paper_schedule` table without rewriting existing ledger tables.
-3. Create two signed-in Hobby projects from this source. Select backend as the FastAPI root and frontend as the Vite root. Each already has its own vercel.json. Set backend Production environment variables `DATABASE_URL` (Neon TLS URL), `CRON_SECRET` (a random secret of at least 32 characters), `TRADING_MODE=paper`, and `FRONTEND_ORIGIN` (the exact frontend HTTPS origin). Leave database and scheduler secrets out of previews and enable Vercel's automatic system environment variables.
-4. Set frontend `VITE_API_URL` to the backend HTTPS origin. Deploy both projects to Production, then check `/api/health` and the dashboard. Confirm that the `paper-trading` schedule appears and verify the first automatic quarter-hour occurrence in Schedules run history. Refresh the dashboard to check its stored quote, time and result. Check Vercel usage and Neon suspend/resume before treating this as an ongoing pilot.
+## Production configuration
 
-The scheduled engine starts with ₦100,000 and five ₦20,000 slots. A scheduled dashboard loads once and updates on demand so an open tab does not keep Neon active. Hobby start times can vary within each 15-minute window. Missed or failed polls can hide opportunities and reset the entry sequence. Exits are checked against current depth on the next valid run. There are no historical fills. Repeated or older slots are skipped. [Schedules limits](https://vercel.com/docs/schedules/limits) · [Neon limits](https://neon.com/pricing)
+- In Google Auth Platform, configure an External audience and add johnkunleajayi@gmail.com as the test user if the app is in Testing. Create a Web application OAuth client with redirect URI https://btc-auto-trader.vercel.app/api/auth/google/callback.
+- In the backend Vercel project's Production environment set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and a random SESSION_SECRET of at least 32 characters. Keep the existing DATABASE_URL and CRON_SECRET. FRONTEND_ORIGIN must be https://btc-auto-trader.vercel.app. Frontend API requests now use the same-origin Vercel rewrite.
+- Run the schema initializer against the target PostgreSQL database before deploying. It preserves the original balances, positions, orders, fills and trades and assigns them to the owner. Verify /api/status returns 401 before sign-in, then sign in and check both controls and the latest scheduled run.
+- Keep old backend deployment URLs protected so the pre-authentication status endpoint cannot be reached through an old deployment.
 
 ## Checks
 

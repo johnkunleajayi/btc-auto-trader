@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.exchange import MarketDataError, OrderBook
 from app.main import create_app
-from app.models import Base, Order
+from app.models import OWNER_EMAIL, Base, TradingSettings, User, Order
 from app.paper import PaperLedger
 
 
@@ -32,6 +32,10 @@ class ScheduledTests(TestCase):
         self.calls = 0
         self.engine = self.new_engine()
         Base.metadata.create_all(self.engine)
+        with Session(self.engine) as session, session.begin():
+            session.add(User(id=1, email=OWNER_EMAIL, role="owner", active=True))
+            session.flush()
+            session.add(TradingSettings(user_id=1, buying=True, selling=True, pullback_percent=2, recovery_percent=0.5))
 
     def new_engine(self):
         engine = create_engine(self.url)
@@ -50,6 +54,11 @@ class ScheduledTests(TestCase):
         with patch("app.main.database_engine", return_value=engine):
             app = create_app(settings, exchange=self, clock=lambda: self.now)
         return TestClient(app)
+
+    def snapshot(self, client):
+        with patch("app.auth.OwnerAuth.require", return_value=1):
+            client.cookies.set("btc-session", "test-status-cookie")
+            return client.get("/api/status").json()
 
     def headers(self, slot=None):
         return {
@@ -89,7 +98,7 @@ class ScheduledTests(TestCase):
                 results = list(workers.map(lambda c: self.tick(c).json()["status"], (client, peer)))
             self.assertCountEqual(results, ["processed", "duplicate_or_old"])
             self.assertEqual(self.calls, 3)
-            state = client.get("/api/status").json()
+            state = self.snapshot(client)
             self.assertEqual(state["capital_ngn"], "100000.00")
             self.assertEqual(state["position_budget_ngn"], "20000.00")
             self.assertEqual(len(state["open_positions"]), 1)
@@ -97,11 +106,11 @@ class ScheduledTests(TestCase):
         with self.client(self.new_engine()) as restarted:
             self.assertEqual(self.tick(restarted).json()["status"], "duplicate_or_old")
             self.now += timedelta(seconds=21)
-            self.assertEqual(restarted.get("/api/status").json()["quote"]["status"], "stale")
+            self.assertEqual(self.snapshot(restarted)["quote"]["status"], "stale")
             self.advance("102000", slots=2)
             self.assertEqual(self.tick(restarted).json()["status"], "processed")
             self.assertEqual(self.tick(restarted, self.slot - timedelta(minutes=15)).json()["status"], "duplicate_or_old")
-            state = restarted.get("/api/status").json()
+            state = self.snapshot(restarted)
             self.assertEqual(state["open_positions"], [])
             self.assertEqual(len(state["trades"]), 1)
             self.assertEqual(Decimal(state["cash_ngn"]), 100000 + Decimal(state["realized_profit_ngn"]))
@@ -116,13 +125,13 @@ class ScheduledTests(TestCase):
             self.advance("98500")
             self.failure = True
             self.assertEqual(self.tick(client).status_code, 503)
-            state = client.get("/api/status").json()
+            state = self.snapshot(client)
             self.assertEqual(state["quote"]["status"], "unavailable")
             self.assertEqual(state["open_positions"], [])
             self.failure = False
             self.advance("98900")
             with patch.object(PaperLedger, "_apply_book", side_effect=SQLAlchemyError("rollback")):
                 self.assertEqual(self.tick(client).status_code, 503)
-            self.assertEqual(client.get("/api/status").json(), state)
+            self.assertEqual(self.snapshot(client), state)
             self.assertEqual(self.tick(client).json()["status"], "processed")
-            self.assertEqual(client.get("/api/status").json()["open_positions"], [])
+            self.assertEqual(self.snapshot(client)["open_positions"], [])
