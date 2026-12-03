@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.exchange import OrderBook
 from app.exchange_accounts import credential_cipher, minimum_slot_cost, seal, slot_budget, unseal
+from app.live_rules import TradingRules
 from app.models import ExchangeAccount, User
 from app.quidax_wallet import WalletError, fetch_balances
 import test_owner
@@ -76,9 +77,10 @@ class ExchangeTests(TestCase):
             self.now += timedelta(seconds=20)
             book = OrderBook(int(self.now.timestamp() * 1000), ((Decimal("99000000"), Decimal(1)),),
                              ((Decimal("100000000"), Decimal(1)),))
+            rules = TradingRules(8, 2, 0, Decimal("1250"), True)
             with patch("app.quidax_wallet.build_opener", return_value=self.wallet_opener()), patch(
                 "app.exchange.QuidaxMarketData.order_book", return_value=book
-            ):
+            ), patch("app.exchange_accounts.fetch_trading_rules", return_value=rules):
                 cap = PATH + "/live-capital"
                 self.assertEqual(client.put(cap, json={"amount_ngn": "19999"}, headers=headers).status_code, 422)
                 result = client.put(cap, json={"amount_ngn": "20000"}, headers=headers).json()
@@ -140,10 +142,26 @@ class ExchangeTests(TestCase):
             with self.assertRaisesRegex(WalletError, "invalid_response"):
                 fetch_balances(KEY)
 
+    def test_wallet_json_numbers_keep_exact_decimal_values(self):
+        for value, expected in (("0.123456789012345678", "0.123456789012345678"), ("true", None)):
+            with patch("app.quidax_wallet.build_opener") as opener:
+                def respond(request, timeout):
+                    currency = request.full_url.rsplit("/", 1)[-1]
+                    return BytesIO(
+                        f'{{"data":{{"currency":"{currency}","balance":{value},"locked":0}}}}'.encode()
+                    )
+                opener.return_value.open.side_effect = respond
+                if expected is None:
+                    with self.assertRaisesRegex(WalletError, "invalid_response"):
+                        fetch_balances(KEY)
+                else:
+                    self.assertEqual(fetch_balances(KEY)["ngn_available"], expected)
+
     def test_slot_budget_and_fee_reserve(self):
         book = OrderBook(0, (), ((Decimal("300000001"), Decimal(1)),))
         self.assertEqual(slot_budget(Decimal("20000.04")), Decimal("4000.00"))
-        self.assertEqual(minimum_slot_cost(book), Decimal("3005"))
+        rules = TradingRules(5, 0, 0, Decimal("1000"), True)
+        self.assertEqual(minimum_slot_cost(book, rules), Decimal("3005"))
 
     def test_additive_migration_preserves_existing_user(self):
         migration = import_module("migrations.versions.0003_exchange_accounts")

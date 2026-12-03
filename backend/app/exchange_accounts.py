@@ -2,7 +2,7 @@ import base64
 import json
 import re
 from datetime import UTC, timedelta
-from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, localcontext
 from os import urandom
 
 from cryptography.exceptions import InvalidTag
@@ -14,14 +14,9 @@ from sqlalchemy.orm import Session
 
 from .config import POSITION_LIMIT
 from .exchange import BTC_NGN, MarketDataError
+from .live_rules import MIN_CAPITAL, fetch_trading_rules
 from .models import ExchangeAccount, User
 from .quidax_wallet import WalletError, fetch_balances
-
-MIN_CAPITAL = Decimal("20000")
-MIN_NOTIONAL = Decimal("1000")
-BTC_STEP = Decimal("0.00001")
-TAKER_FEE = Decimal("0.001")
-
 
 def credential_cipher(key):
     try:
@@ -46,17 +41,19 @@ def slot_budget(amount):
     return (amount / POSITION_LIMIT).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
 
 
-def minimum_slot_cost(book):
+def minimum_slot_cost(book, rules):
     best_ask = book.asks[0][0]
-    quantity = (MIN_NOTIONAL / best_ask).quantize(BTC_STEP, rounding=ROUND_CEILING)
+    step = Decimal(1).scaleb(-rules.base_precision)
+    tick = Decimal(1).scaleb(-rules.price_precision)
+    quantity = (rules.minimum_order_ngn / best_ask).quantize(step, rounding=ROUND_CEILING)
     remaining = quantity
-    cost = Decimal(0)
     for price, depth in book.asks:
         fill = min(remaining, depth)
-        cost += price.to_integral_value(rounding=ROUND_CEILING) * fill
         remaining -= fill
         if not remaining:
-            return cost.to_integral_value(rounding=ROUND_CEILING) + (cost * TAKER_FEE).to_integral_value(rounding=ROUND_CEILING)
+            quote_step = Decimal(1).scaleb(-rules.quote_precision)
+            ceiling = (quantity * price.quantize(tick, rounding=ROUND_CEILING)).quantize(quote_step, rounding=ROUND_CEILING)
+            return ceiling + rules.fee_reserve(ceiling)
     raise HTTPException(422, "Insufficient market depth to validate the allocation")
 
 
@@ -132,10 +129,14 @@ def exchange_router(auth, engine, settings, market, clock, wallet_reader=fetch_b
                     if action == "capital":
                         if value > Decimal(balances["ngn_available"]):
                             raise HTTPException(422, "Allocation exceeds available Quidax NGN")
+                        rules = fetch_trading_rules()
                         book = market.order_book(BTC_NGN)
                         if not book.fresh(clock(), settings.max_quote_age_seconds):
                             raise MarketDataError()
-                        if slot_budget(value) < minimum_slot_cost(book):
+                        with localcontext() as context:
+                            context.prec = 64
+                            minimum = minimum_slot_cost(book, rules)
+                        if slot_budget(value) < minimum:
                             raise HTTPException(422, "Per-position budget cannot cover the minimum BTC/NGN order and fee reserve")
                         account.live_capital_ngn = value
                 except WalletError as error:

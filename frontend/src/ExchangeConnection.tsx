@@ -1,3 +1,4 @@
+import LiveReadiness from "./LiveReadiness"
 import { useEffect, useState, type FormEvent } from 'react'
 
 type Snapshot = {
@@ -124,6 +125,7 @@ export default function ExchangeConnection({ csrf }: { csrf: string }) {
       </> : !message && <p role="status">Checking exchange status…</p>}
       {busy && <p role="status">Checking exchange settings…</p>}
       {message && <p role={error ? 'alert' : 'status'}>{message}</p>}
+      <LiveReadiness csrf={csrf} />
     </section>
   )
 }

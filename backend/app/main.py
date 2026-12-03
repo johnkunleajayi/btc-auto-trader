@@ -15,6 +15,7 @@ from .config import PILOT_CAPITAL, POSITION_LIMIT, SCHEDULE_NAME, SCHEDULE_SECON
 from .db import database_engine
 from .exchange import BTC_NGN, QuidaxMarketData
 from .exchange_accounts import exchange_router
+from .live_readiness import readiness_router
 from .monitor import PaperMonitor
 from .paper import PaperLedger, PositionNotOpen, minimum_allocation
 
@@ -59,6 +60,7 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
     auth = OwnerAuth(settings, engine)
     app.include_router(auth.router())
     app.include_router(exchange_router(auth, engine, settings, monitor.exchange, clock))
+    app.include_router(readiness_router(auth, engine, settings, monitor.exchange, clock))
 
     @app.middleware("http")
     async def disable_caching(request, call_next):

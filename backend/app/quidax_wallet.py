@@ -26,7 +26,7 @@ def fetch_balances(key: str) -> dict:
         })
         try:
             with build_opener(NoRedirect()).open(request, timeout=4) as response:
-                payload = json.loads(response.read(65536))
+                payload = json.loads(response.read(65536), parse_float=Decimal)
         except HTTPError as error:
             status = {401: "invalid_credentials", 403: "exchange_forbidden",
                       429: "rate_limited", 444: "rate_limited"}.get(error.code, "exchange_unavailable")
@@ -42,7 +42,10 @@ def fetch_balances(key: str) -> dict:
             if wallet["currency"] != currency:
                 raise ValueError
             for field, name in (("balance", "available"), ("locked", "locked")):
-                amount = Decimal(wallet[field])
+                raw = wallet[field]
+                if type(raw) not in (str, int, Decimal):
+                    raise ValueError
+                amount = Decimal(raw)
                 if not amount.is_finite() or not 0 <= amount < Decimal("1e18") or amount.as_tuple().exponent < -18:
                     raise ValueError
                 balances[f"{currency}_{name}"] = format(amount, "f")

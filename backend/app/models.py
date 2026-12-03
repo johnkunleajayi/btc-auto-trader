@@ -178,3 +178,14 @@ class ExchangeAccount(Base):
     next_request_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(32), default="disconnected")
     live_capital_ngn: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+
+
+class LiveReadinessEvent(Base):
+    __tablename__ = "live_readiness_events"
+    __table_args__ = (Index("live_readiness_recent", "user_id", "created_at"),)
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    event_key: Mapped[str] = mapped_column(String(36), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    outcome: Mapped[str] = mapped_column(String(40))
+    rules: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
