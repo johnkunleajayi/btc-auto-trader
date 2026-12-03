@@ -45,3 +45,17 @@ The owner's five slots each reserve up to ₦20,000, including entry fees. The e
 ## Checks
 
 From `backend`, install `requirements-dev.txt` and run `..\.venv\Scripts\python.exe -m unittest discover -s tests`. The sequence tests use a disposable local database. From `frontend`, run `npm run build`.
+
+## Deploy custom automatic sell targets
+
+1. Rehearse on a disposable database with the current schema. Confirm the intended Neon connection in the ignored root .env or DATABASE_URL environment variable. Keep credentials out of command arguments and source control.
+2. From C:\btc-auto-trader\backend, install requirements-dev.txt with the project Python, then run Alembic against the intended Neon database before publishing the updated backend:
+
+    ..\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+    ..\.venv\Scripts\python.exe -m alembic upgrade head
+    ..\.venv\Scripts\python.exe -m alembic current
+
+3. Confirm current reports 0001_custom_sell_target. Deploy the backend first, then the frontend. Keep the existing Google, Neon and Vercel Schedules configuration. Verify anonymous requests are rejected and use the owner dashboard to check the original, custom and effective targets.
+4. Before rolling back to a backend that does not honor custom targets, stop automatic selling. Keep the additive column and its saved settings intact during code rollback.
+
+Target changes and paper fills use the same per-user database lock. A committed update applies to the next evaluation that obtains the lock. If a sale commits first, the target editor receives a conflict. Saving or resetting only updates the target. The scheduled engine still checks bid depth, fees and the global selling switch.

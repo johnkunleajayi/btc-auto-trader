@@ -13,7 +13,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.exchange import OrderBook
 from app.main import create_app
-from app.models import OWNER_EMAIL, Base, TradingSettings, User
+from app.models import OWNER_EMAIL, Base, Position, TradingSettings, User
 from app.paper import PaperLedger
 
 ORIGIN = "https://paper.example.test"
@@ -107,3 +107,34 @@ class OwnerTests(TestCase):
         self.assertGreater(Decimal(owner.dashboard()["realized_profit_ngn"]), 0)
         self.assertEqual(other.dashboard()["realized_profit_ngn"], "0.00")
         self.assertEqual(other.dashboard()["trades"], [])
+
+    def test_sell_target_updates_require_owner_csrf_and_open_position(self):
+        with self.client() as client:
+            with Session(self.engine) as session, session.begin():
+                for user_id, slot, state in [(1, 1, "open"), (2, 1, "open"), (1, 2, "closed")]:
+                    session.add(Position(user_id=user_id, slot=slot, state=state, budget_ngn=20000,
+                                         target_price_ngn=Decimal("82215181.63")))
+            url = "/api/positions/1/sell-target"
+            self.assertEqual(client.put(url, json={"target_ngn": "88000000"}).status_code, 401)
+            self.assertEqual(client.delete(url).status_code, 401)
+            self.login(client)
+            status = client.get("/api/status").json()
+            self.assertEqual(len(status["open_positions"]), 1)
+            self.assertEqual(client.put(url, json={"target_ngn": "88000000"}).status_code, 403)
+            headers = {"Origin": ORIGIN, "X-CSRF-Token": status["csrf_token"]}
+            for invalid in (0, "0", "-1", "NaN", "Infinity", "1.001", "1000000000000"):
+                self.assertEqual(client.put(url, json={"target_ngn": invalid}, headers=headers).status_code, 422)
+            self.assertEqual(client.put("/api/positions/2/sell-target", json={"target_ngn": "1"},
+                                        headers=headers).status_code, 404)
+            self.assertEqual(client.delete("/api/positions/3/sell-target", headers=headers).status_code, 409)
+            response = client.put(url, json={"target_ngn": "88000000"}, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["original_target_ngn"], "82215181.63")
+            self.assertEqual(response.json()["effective_target_ngn"], "88000000.00")
+            updated = client.get("/api/status").json()
+            self.assertEqual(updated["open_positions"][0]["custom_target_ngn"], "88000000.00")
+            self.assertEqual(updated["trades"], [])
+            reset = client.delete(url, headers=headers)
+            self.assertEqual(reset.status_code, 200)
+            self.assertIsNone(reset.json()["custom_target_ngn"])
+            self.assertEqual(reset.json()["effective_target_ngn"], "82215181.63")

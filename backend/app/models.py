@@ -82,6 +82,11 @@ class Position(Base):
     quantity_btc: Mapped[Decimal] = mapped_column(server_default="0")
     average_entry_ngn: Mapped[Decimal | None]
     target_price_ngn: Mapped[Decimal | None]
+    custom_sell_target_ngn: Mapped[Decimal | None]
+
+    @property
+    def effective_target_ngn(self) -> Decimal | None:
+        return self.custom_sell_target_ngn if self.custom_sell_target_ngn is not None else self.target_price_ngn
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     closed_at: Mapped[datetime | None]
 

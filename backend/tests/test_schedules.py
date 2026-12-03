@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from threading import Event
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from app.config import Settings
 from app.exchange import MarketDataError, OrderBook
 from app.main import create_app
 from app.models import OWNER_EMAIL, Base, TradingSettings, User, Order
-from app.paper import PaperLedger
+from app.paper import PaperLedger, PositionNotOpen
 
 
 class ScheduledTests(TestCase):
@@ -135,3 +136,69 @@ class ScheduledTests(TestCase):
             self.assertEqual(self.snapshot(client), state)
             self.assertEqual(self.tick(client).json()["status"], "processed")
             self.assertEqual(self.snapshot(client)["open_positions"], [])
+
+    def test_custom_targets_survive_restart_and_sell_independently_at_bid(self):
+        settings = Settings(_env_file=None, cron_secret="test-schedule-secret")
+        ledger = PaperLedger(self.engine, settings, lambda: self.now)
+        with self.client(self.engine) as client:
+            for mid in ("100000", "98000", "98500", "95800", "96400"):
+                self.advance(mid)
+                self.assertEqual(self.tick(client).status_code, 200)
+            first, second = self.snapshot(client)["open_positions"]
+            ledger.set_position_target(first["id"], Decimal("110000"))
+            ledger.set_position_target(second["id"], Decimal("105000"))
+            ledger.set_control("selling", False)
+            self.advance("110010")
+            self.assertEqual(self.tick(client).status_code, 200)
+            self.assertEqual(len(self.snapshot(client)["open_positions"]), 2)
+
+        with self.client(self.new_engine()) as restarted:
+            ledger.set_control("selling", True)
+            self.assertEqual([p["custom_target_ngn"] for p in self.snapshot(restarted)["open_positions"]],
+                             ["110000.00", "105000.00"])
+            self.advance("105009")
+            self.tick(restarted)
+            self.assertEqual(len(self.snapshot(restarted)["open_positions"]), 2)
+            self.advance("105010")
+            self.tick(restarted)
+            self.assertEqual(self.tick(restarted).json()["status"], "duplicate_or_old")
+            self.assertEqual([p["slot"] for p in self.snapshot(restarted)["open_positions"]], [1])
+            self.advance("110010")
+            self.tick(restarted)
+            self.assertEqual(len(self.snapshot(restarted)["trades"]), 2)
+
+    def test_sell_commit_precedes_concurrent_target_update(self):
+        settings = Settings(_env_file=None, cron_secret="test-schedule-secret")
+        ledger = PaperLedger(self.engine, settings, lambda: self.now)
+        peer = PaperLedger(self.new_engine(), settings, lambda: self.now)
+        with self.client(self.engine) as client:
+            for mid in ("100000", "98000", "98500"):
+                self.advance(mid)
+                self.tick(client)
+            position = self.snapshot(client)["open_positions"][0]
+            ledger.set_position_target(position["id"], Decimal("101000"))
+            self.advance("101010")
+            visit, release, edit_started = Event(), Event(), Event()
+
+            def fetch():
+                visit.set()
+                if not release.wait(3):
+                    raise AssertionError("Concurrent edit was not started")
+                return self.order_book(None)
+
+            def edit():
+                edit_started.set()
+                peer.set_position_target(position["id"], Decimal("105000"))
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                tick = workers.submit(ledger.scheduled_tick, int(self.slot.timestamp()), fetch)
+                try:
+                    self.assertTrue(visit.wait(3))
+                    change = workers.submit(edit)
+                    self.assertTrue(edit_started.wait(3))
+                finally:
+                    release.set()
+                self.assertEqual(tick.result(timeout=5), "processed")
+                with self.assertRaises(PositionNotOpen):
+                    change.result(timeout=5)
+            self.assertEqual(len(self.snapshot(client)["trades"]), 1)

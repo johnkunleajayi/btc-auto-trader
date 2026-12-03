@@ -1,10 +1,11 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from decimal import Decimal
 from hmac import compare_digest
 from threading import Thread
 
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, StrictBool
+from pydantic import BaseModel, StrictBool, StrictStr, Field
 from typing import Literal
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -14,12 +15,16 @@ from .config import PILOT_CAPITAL, POSITION_LIMIT, SCHEDULE_NAME, SCHEDULE_SECON
 from .db import database_engine
 from .exchange import BTC_NGN, QuidaxMarketData
 from .monitor import PaperMonitor
-from .paper import PaperLedger
+from .paper import PaperLedger, PositionNotOpen
 
 
 class ControlUpdate(BaseModel):
     side: Literal['buying', 'selling']
     enabled: StrictBool
+
+
+class SellTargetUpdate(BaseModel):
+    target_ngn: StrictStr = Field(pattern=r"^[0-9]{1,12}(?:\.[0-9]{1,2})?$")
 
 
 def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda: datetime.now(UTC)) -> FastAPI:
@@ -65,6 +70,27 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
             raise HTTPException(403, "Owner access required") from None
         except SQLAlchemyError:
             raise HTTPException(503, "Trading settings unavailable") from None
+
+    def change_target(request: Request, position_id: int, target: Decimal | None):
+        user_id = auth.require(request, csrf=True)
+        if target is not None and not 0 < target < Decimal("1000000000000"):
+            raise HTTPException(422, "Enter a positive NGN target below ₦1 trillion")
+        try:
+            return PaperLedger(engine, settings, clock, user_id=user_id).set_position_target(position_id, target)
+        except PositionNotOpen:
+            raise HTTPException(409, "Only open positions can be changed") from None
+        except LookupError:
+            raise HTTPException(404, "Position not found") from None
+        except SQLAlchemyError:
+            raise HTTPException(503, "Position target unavailable") from None
+
+    @app.put("/api/positions/{position_id}/sell-target")
+    def update_target(request: Request, position_id: int, change: SellTargetUpdate):
+        return change_target(request, position_id, Decimal(change.target_ngn))
+
+    @app.delete("/api/positions/{position_id}/sell-target")
+    def reset_target(request: Request, position_id: int):
+        return change_target(request, position_id, None)
 
     @app.get("/api/health")
     def health():

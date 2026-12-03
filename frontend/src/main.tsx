@@ -2,11 +2,17 @@ import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 
-type Position = {
+type PositionTargets = {
+  id: number
+  original_target_ngn: string | null
+  custom_target_ngn: string | null
+  effective_target_ngn: string | null
+}
+
+type Position = PositionTargets & {
   slot: number
   quantity_btc: string
   entry_ngn: string | null
-  target_ngn: string | null
   cost_ngn: string
   state: string
 }
@@ -85,6 +91,70 @@ const feedLabels = {
   fresh: 'Latest quote',
   unavailable: 'Feed unavailable',
   stale: 'Stale quote',
+}
+
+function PositionTargetEditor({ position, csrf, onSaved }: {
+  position: Position
+  csrf: string
+  onSaved: (targets: PositionTargets) => void
+}) {
+  const [draft, setDraft] = useState(position.custom_target_ngn ?? '')
+  const [pending, setPending] = useState(false)
+  const [message, setMessage] = useState<{ text: string; error: boolean }>()
+  useEffect(() => setDraft(position.custom_target_ngn ?? ''), [position.custom_target_ngn])
+
+  async function save(reset: boolean) {
+    const target = draft.trim()
+    if (!reset && (!/^[0-9]{1,12}(?:\.[0-9]{1,2})?$/.test(target) || !/[1-9]/.test(target))) {
+      setMessage({ text: 'Enter a positive NGN price below ₦1 trillion with up to two decimals.', error: true })
+      return
+    }
+    setPending(true)
+    setMessage(undefined)
+    try {
+      const response = await fetch('/api/positions/' + position.id + '/sell-target', {
+        method: reset ? 'DELETE' : 'PUT',
+        headers: { 'X-CSRF-Token': csrf, ...(reset ? {} : { 'Content-Type': 'application/json' }) },
+        body: reset ? undefined : JSON.stringify({ target_ngn: target }),
+      })
+      if (!response.ok) {
+        const text = response.status === 409 || response.status === 404 ? 'This position is no longer editable. Refresh the dashboard.' :
+          response.status === 401 || response.status === 403 ? 'Your session needs to be refreshed.' : 'Target could not be saved. Try again.'
+        setMessage({ text, error: true })
+        return
+      }
+      const targets: PositionTargets = await response.json()
+      setDraft(targets.custom_target_ngn ?? '')
+      onSaved(targets)
+      setMessage({ text: reset ? 'Original target restored.' : 'Custom target saved.', error: false })
+    } catch {
+      setMessage({ text: 'Could not reach the server. Refresh the dashboard before retrying.', error: true })
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return (
+    <div className="mt-2 text-xs">
+      <p className="text-(--muted)">Original target {money(position.original_target_ngn)}</p>
+      <p className="mt-1 font-medium">Effective target {money(position.effective_target_ngn)}
+        {position.custom_target_ngn !== null ? ' (custom)' : ' (original)'}</p>
+      <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); void save(false) }}>
+        <label className="grid gap-1">
+          Custom sell target (NGN)
+          <input className="w-44 rounded-lg border border-(--line) bg-black/20 px-3 py-2"
+            inputMode="decimal" value={draft} onChange={event => setDraft(event.target.value)}
+            placeholder="88000000" maxLength={15} disabled={pending} required />
+        </label>
+        <button className="rounded-lg border border-(--line) px-3 py-2 hover:bg-white/10 disabled:opacity-50"
+          type="submit" disabled={pending}>Save Target</button>
+        <button className="rounded-lg border border-(--line) px-3 py-2 hover:bg-white/10 disabled:opacity-50"
+          type="button" disabled={pending || position.custom_target_ngn === null}
+          onClick={() => void save(true)}>Reset to Original Target</button>
+      </form>
+      {message && <p role={message.error ? 'alert' : 'status'} className={'mt-2 ' + (message.error ? 'text-amber-300' : 'text-emerald-300')}>{message.text}</p>}
+    </div>
+  )
 }
 
 function App() {
@@ -304,7 +374,12 @@ function App() {
                         {position ? position.state + ' · ' + position.quantity_btc + ' BTC' : positions ? 'Available' : '—'}
                       </span>
                     </div>
-                    {position && <p className="mt-1 text-xs text-(--muted)">Entry {money(position.entry_ngn)} · Target {money(position.target_ngn)} · Cost {money(position.cost_ngn)}</p>}
+                    {position && <p className="mt-1 text-xs text-(--muted)">Entry {money(position.entry_ngn)} · Cost {money(position.cost_ngn)}</p>}
+                    {position?.state === 'open' && <PositionTargetEditor key={position.id} position={position}
+                      csrf={status.csrf_token} onSaved={targets => setStatus(current => current && {
+                        ...current,
+                        open_positions: current.open_positions?.map(item => item.id === targets.id ? { ...item, ...targets } : item),
+                      })} />}
                   </li>
                 )
               })}

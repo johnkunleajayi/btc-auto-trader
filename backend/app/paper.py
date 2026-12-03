@@ -45,6 +45,23 @@ def buy_fill(asks: tuple[Level, ...], gross_limit: Decimal) -> tuple[Decimal, De
     return None
 
 
+def position_targets(position: Position) -> dict:
+    def price(value: Decimal | None) -> str | None:
+        return format(value, ".2f") if value is not None else None
+
+    return {
+        "id": position.id,
+        "target_ngn": price(position.target_price_ngn),
+        "original_target_ngn": price(position.target_price_ngn),
+        "custom_target_ngn": price(position.custom_sell_target_ngn),
+        "effective_target_ngn": price(position.effective_target_ngn),
+    }
+
+
+class PositionNotOpen(Exception):
+    pass
+
+
 class PaperLedger:
     def __init__(self, engine: Engine, settings: Settings, clock=lambda: datetime.now(UTC), *, user_id: int = OWNER_ID):
         self.engine = engine
@@ -193,6 +210,20 @@ class PaperLedger:
             setattr(controls, side, enabled)
             return {"buying": controls.buying, "selling": controls.selling}
 
+    def set_position_target(self, position_id: int, target: Decimal | None) -> dict:
+        with Session(self.engine) as session, session.begin():
+            # The same tenant lock protects the state check, the edit and automatic fills.
+            self._locked_state(session)
+            position = session.scalar(select(Position).where(
+                Position.id == position_id, Position.user_id == self.user_id,
+            ))
+            if position is None:
+                raise LookupError
+            if position.state != "open":
+                raise PositionNotOpen
+            position.custom_sell_target_ngn = target
+            return position_targets(position)
+
     def _realized_profit(self, session):
         return session.scalar(select(func.coalesce(func.sum(Trade.net_profit_ngn), 0))
                               .join(Position).where(Position.user_id == self.user_id))
@@ -251,12 +282,14 @@ class PaperLedger:
     def _sell(self, session, book, position, bids, fee_rate):
         quantity = position.quantity_btc
         remaining, raw_proceeds = quantity, ZERO
-        floor = position.target_price_ngn
+        floor = position.effective_target_ngn
+        if floor is None:
+            return "missing_exit_target"
         if position.net_target_percent is not None:
             net_required = position.reserved_ngn + cash(
                 position.reserved_ngn * position.net_target_percent / 100, ROUND_UP,
             )
-            floor = (net_required + KOBO) / ((1 - fee_rate) * quantity)
+            floor = max(floor, (net_required + KOBO) / ((1 - fee_rate) * quantity))
         if bids[0][0] < floor:
             return "below_exit_target"
         consumed = []
@@ -342,7 +375,7 @@ class PaperLedger:
                 "open_positions": [
                     {"slot": p.slot, "quantity_btc": format(p.quantity_btc, ".8f"),
                      "entry_ngn": format(p.average_entry_ngn, ".2f") if p.average_entry_ngn else None,
-                     "target_ngn": format(p.target_price_ngn, ".2f") if p.target_price_ngn else None,
+                     **position_targets(p),
                      "cost_ngn": format(p.reserved_ngn, ".2f"), "state": p.state}
                     for p in positions
                 ],
