@@ -29,7 +29,14 @@ type Trade = {
   closed_at: string
 }
 
-type Status = {
+type Allocation = {
+  authorized_capital_ngn: string
+  position_budget_ngn: string
+  allocation_remaining_ngn: string
+  allocation_overcommitted: boolean
+}
+
+type Status = Partial<Allocation> & {
   mode: 'paper'
   scheduled: boolean
   last_successful_check?: string | null
@@ -38,7 +45,7 @@ type Status = {
   exchange: string
   position_limit: number
   capital_ngn: string
-  position_budget_ngn: string
+  minimum_allocation_ngn?: string
   cash_ngn?: string
   reserved_ngn?: string
   btc_balance?: string
@@ -135,25 +142,80 @@ function PositionTargetEditor({ position, csrf, onSaved }: {
   }
 
   return (
-    <div className="mt-2 text-xs">
+    <div className="mt-2 text-sm">
       <p className="text-(--muted)">Original target {money(position.original_target_ngn)}</p>
       <p className="mt-1 font-medium">Effective target {money(position.effective_target_ngn)}
         {position.custom_target_ngn !== null ? ' (custom)' : ' (original)'}</p>
       <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); void save(false) }}>
         <label className="grid gap-1">
           Custom sell target (NGN)
-          <input className="w-44 rounded-lg border border-(--line) bg-black/20 px-3 py-2"
+          <input className="field"
             inputMode="decimal" value={draft} onChange={event => setDraft(event.target.value)}
             placeholder="88000000" maxLength={15} disabled={pending} required />
         </label>
-        <button className="rounded-lg border border-(--line) px-3 py-2 hover:bg-white/10 disabled:opacity-50"
+        <button className="button"
           type="submit" disabled={pending}>Save Target</button>
-        <button className="rounded-lg border border-(--line) px-3 py-2 hover:bg-white/10 disabled:opacity-50"
+        <button className="button"
           type="button" disabled={pending || position.custom_target_ngn === null}
           onClick={() => void save(true)}>Reset to Original Target</button>
       </form>
-      {message && <p role={message.error ? 'alert' : 'status'} className={'mt-2 ' + (message.error ? 'text-amber-300' : 'text-emerald-300')}>{message.text}</p>}
+      {message && <p role={message.error ? 'alert' : 'status'} className={'mt-2 ' + (message.error ? 'negative' : 'positive')}>{message.text}</p>}
     </div>
+  )
+}
+
+function profitClass(value?: string) {
+  if (!value || !/[1-9]/.test(value)) return ''
+  return value.startsWith('-') ? 'negative' : 'positive'
+}
+
+function CapitalAllocation({ status, onSaved }: { status: Status; onSaved: (data: Allocation) => void }) {
+  const [amount, setAmount] = useState(status.authorized_capital_ngn ?? '')
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState<{ text: string; error: boolean }>()
+  useEffect(() => setAmount(status.authorized_capital_ngn ?? ''), [status.authorized_capital_ngn])
+
+  async function save() {
+    setBusy(true)
+    setNotice(undefined)
+    try {
+      const response = await fetch('/api/capital-allocation', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': status.csrf_token },
+        body: JSON.stringify({ authorized_capital_ngn: amount.trim() }),
+      })
+      if (response.status === 422) {
+        setNotice({ text: 'Enter at least ' + money(status.minimum_allocation_ngn) + ' and less than ₦1 trillion, with up to two decimals.', error: true })
+        return
+      }
+      if (!response.ok) throw new Error('Allocation update failed')
+      onSaved(await response.json())
+      setNotice({ text: 'Allocation saved for future buys.', error: false })
+    } catch {
+      setNotice({ text: 'Allocation could not be saved. Refresh and try again.', error: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section id="capital" className="panel p-4" aria-labelledby="capital-title">
+      <h2 id="capital-title" className="font-semibold">Trading Capital Allocation</h2>
+      <p className="mt-1 text-sm text-(--muted)">Set the maximum committed to automated buys.</p>
+      <form className="mt-4 grid gap-2" onSubmit={event => { event.preventDefault(); void save() }}>
+        <label htmlFor="allocation" className="text-sm font-medium">Authorized capital (NGN)</label>
+        <input id="allocation" className="field" inputMode="decimal" maxLength={15} required value={amount}
+          onChange={event => setAmount(event.target.value)} disabled={busy || !status.authorized_capital_ngn} />
+        <button className="button primary" disabled={busy || !status.authorized_capital_ngn}>Save Allocation</button>
+      </form>
+      <dl className="mt-3 grid grid-cols-2 gap-2 text-sm">
+        <div><dt className="text-(--muted)">Budget per slot</dt><dd className="font-semibold">{money(status.position_budget_ngn)}</dd></div>
+        <div><dt className="text-(--muted)">Uncommitted limit</dt><dd className="font-semibold">{money(status.allocation_remaining_ngn)}</dd></div>
+      </dl>
+      {status.allocation_overcommitted && <p className="negative mt-3 text-sm">Commitments exceed the limit. New buys are blocked until sufficient capacity is freed.</p>}
+      <p className="mt-3 text-sm text-(--muted)">Buys also require sufficient paper cash.</p>
+      {notice && <p role={notice.error ? 'alert' : 'status'} className={'mt-2 text-sm ' + (notice.error ? 'negative' : 'positive')}>{notice.text}</p>}
+    </section>
   )
 }
 
@@ -256,13 +318,13 @@ function App() {
     return (
       <main className="mx-auto max-w-md px-5 py-20">
         <section className="panel p-8">
-          <h1 className="text-2xl font-semibold">BTC Auto Trader</h1>
+          <h1><img src="/brand/logo.svg" width="245" height="48" alt="BTC Auto Trader" /></h1>
           <p className="mt-3 text-sm text-(--muted)">
             {denied ? 'Sign-in was denied. Use the authorized Google account.' :
               error ? 'Dashboard unavailable.' : signedOut ? 'Sign in to the paper-trading dashboard.' : 'Checking sign-in…'}
           </p>
           {(signedOut || error) && (
-            <a className="mt-6 inline-block rounded-lg bg-(--accent) px-4 py-2 font-semibold text-black" href="/api/auth/google">
+            <a className="button primary mt-6" href="/api/auth/google">
               Sign in with Google
             </a>
           )}
@@ -271,165 +333,137 @@ function App() {
     )
   }
 
-  return (
-    <>
-      <header className="border-b border-(--line)">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-5 sm:px-8">
-          <div className="flex items-center gap-3 font-semibold">
-            <span className="grid size-9 place-items-center rounded-xl bg-(--accent) text-xl text-black" aria-hidden="true">₿</span>
-            BTC Auto Trader
-          </div>
-          <button type="button" className="ml-auto text-sm text-(--muted)" disabled={saving} onClick={() => void update()}>Sign out</button>
-          <span className="rounded-full border border-[#614620] bg-[#312411] px-3 py-1 text-xs font-semibold text-(--accent)">Paper trading</span>
-        </div>
-      </header>
-      <main className="mx-auto max-w-6xl px-5 py-10 sm:px-8 sm:py-14">
-        <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
-          <div>
-            <p className="mb-2 text-sm font-medium text-(--accent)">{status?.exchange ?? 'Quidax'} · {status?.market ?? 'BTC/NGN'}</p>
-            <h1 className="text-4xl font-semibold tracking-tight sm:text-5xl">Trading overview</h1>
-          </div>
-          <p role="status" className="flex items-center gap-2 text-sm text-(--muted)">
-            <span className={'size-2 rounded-full ' + (!error && status?.engine === 'running' ? 'bg-emerald-400' : 'bg-amber-400')} />
-            {error ? 'API unavailable' : status ? engineLabels[status.engine] : 'Connecting to API'}
-          </p>
-        </div>
-        {error && (
-          <div className="panel mb-5 flex flex-wrap items-center justify-between gap-3 p-4 text-sm">
-            <p>{status ? 'Showing the last dashboard update.' : 'Start the FastAPI backend to load your dashboard.'}</p>
-            <button className="rounded-lg border border-(--line) px-3 py-2 hover:bg-white/10" onClick={() => setAttempt(attempt + 1)}>Retry connection</button>
-          </div>
-        )}
+  const blocked = saving || error || status.engine === 'database_unavailable'
+  const sections = [['overview', 'Overview'], ['capital', 'Trading Capital'], ['positions', 'Positions'], ['strategy', 'Strategy'], ['trades', 'Trade History']]
 
-        <section className="panel mb-5 p-5" aria-label="Trading controls">
-          <div className="flex flex-wrap gap-3">
-            {(['buying', 'selling'] as const).map(side => (
-              <button type="button" key={side} disabled={saving || error || status.engine === 'database_unavailable'}
-                className="rounded-lg border border-(--line) px-4 py-2 capitalize hover:bg-white/10 disabled:opacity-50"
-                onClick={() => void update(side)}>
-                {status.controls[side] ? 'Stop' : 'Start'} {side === 'buying' ? 'Buying' : 'Selling'}
-              </button>
-            ))}
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <img src="/brand/logo-dark.svg" width="176" height="35" alt="BTC Auto Trader" />
+        <nav aria-label="Dashboard sections">{sections.map(([id, label]) => <a key={id} href={'#' + id}>{label}</a>)}</nav>
+      </aside>
+      <div className="workspace">
+        <header className="bar flex flex-wrap items-center gap-3 px-5 py-4">
+          <span className="font-semibold">{status.exchange} · {status.market}</span>
+          <span className="pill">Paper trading</span>
+          <span role="status" className={'ml-auto text-sm ' + (error ? 'negative' : 'text-(--muted)')}>
+            {error ? 'API unavailable' : engineLabels[status.engine]}
+          </span>
+          <button type="button" className="button" disabled={saving} onClick={() => void update()}>Sign out</button>
+        </header>
+        <main id="overview" className="content">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <h1 className="text-3xl font-semibold tracking-tight">Trading overview</h1>
+            <div className="flex flex-wrap gap-2" aria-label="Trading controls">
+              {(['buying', 'selling'] as const).map(side => (
+                <button type="button" key={side} className="button" disabled={blocked} onClick={() => void update(side)}>
+                  {status.controls[side] ? 'Stop' : 'Start'} {side === 'buying' ? 'Buying' : 'Selling'}
+                </button>
+              ))}
+            </div>
           </div>
-          {actionError && <p role="alert" className="mt-2 text-sm text-amber-300">Action failed. Refresh before trying again.</p>}
+          {error && <p role="alert" className="negative mb-3 text-sm">Showing the last dashboard update.</p>}
+          {actionError && <p role="alert" className="negative mb-3 text-sm">Action failed. Refresh before trying again.</p>}
           {status.decision && (
-            <p className="mt-3 text-sm text-(--muted)">
-              Last buying decision: {status.decision.buying.replaceAll('_', ' ')}
+            <p className="panel mb-3 px-4 py-3 text-sm text-(--muted)">
+              <strong className="text-(--navy)">Last buying decision</strong> {status.decision.buying.replaceAll('_', ' ')}
               {Object.entries(status.decision.selling).map(([slot, decision]) =>
-                ' · Slot ' + slot + ': ' + decision.replaceAll('_', ' '))}
+                ' · Slot ' + slot + ' ' + decision.replaceAll('_', ' '))}
             </p>
           )}
-        </section>
-
-        <section className="panel mb-5 flex flex-wrap items-end justify-between gap-5 p-5" aria-labelledby="market">
-          <div>
-            <h2 id="market" className="text-sm text-(--muted)">BTC/NGN midpoint</h2>
-            <p className="mt-1 text-3xl font-semibold tabular-nums">{money(quote?.mid_ngn)}</p>
-          </div>
-          <dl className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
-            <div><dt className="text-(--muted)">Bid</dt><dd>{money(quote?.bid_ngn)}</dd></div>
-            <div><dt className="text-(--muted)">Ask</dt><dd>{money(quote?.ask_ngn)}</dd></div>
-            <div><dt className="text-(--muted)">Spread</dt><dd>{money(quote?.spread_ngn)}</dd></div>
-          </dl>
-          <div className="text-xs text-(--muted)">
-            <p>{error ? 'Last known quote' : feed ? feedLabels[feed] : 'Waiting for quote'}</p>
-            {quote?.as_of && <time dateTime={quote.as_of}>{dates.format(new Date(quote.as_of))}</time>}
-            {status?.scheduled && (
-              <div className="mt-2">
-                <p>Last successful check {status.last_successful_check ? dates.format(new Date(status.last_successful_check)) : '—'}</p>
-                <button className="mt-2 rounded-lg border border-(--line) px-3 py-2 hover:bg-white/10" onClick={() => setAttempt(value => value + 1)}>Refresh dashboard</button>
+          <div className="overview">
+            <section className="market-card" aria-labelledby="market">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div><h2 id="market" className="secondary text-sm font-semibold">BTC/NGN midpoint</h2>
+                  <p className="midpoint mt-1 text-3xl font-semibold tabular-nums">{money(quote?.mid_ngn)}</p></div>
+                <button className="button" onClick={() => setAttempt(value => value + 1)}>Refresh</button>
               </div>
-            )}
-          </div>
-        </section>
-
-        <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {[
-            ['Available cash', money(status?.cash_ngn)],
-            ['Capital in positions', money(status?.reserved_ngn)],
-            ['BTC held', status?.btc_balance ?? '—'],
-            ['Realized net profit', money(status?.realized_profit_ngn)],
-          ].map(([label, value]) => (
-            <div className="panel min-w-0 p-4 sm:p-5" key={label}>
-              <dt className="text-sm text-(--muted)">{label}</dt>
-              <dd className="mt-2 break-all text-xl font-semibold tabular-nums sm:text-2xl">{value}</dd>
-            </div>
-          ))}
-        </dl>
-
-        <div className="mt-5 grid gap-5 md:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
-          <section className="panel overflow-hidden" aria-labelledby="positions">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-(--line) p-5">
-              <h2 className="text-lg font-semibold" id="positions">Position slots</h2>
-              <span className="text-xs text-(--muted)">{positions ? positions.length + ' / ' + status?.position_limit + ' occupied' : 'Ledger unavailable'}</span>
-            </div>
-            <ul className="divide-y divide-(--line)">
-              {Array.from({ length: status?.position_limit ?? 5 }, (_, index) => {
-                const position = positions?.find(item => item.slot === index + 1)
-                return (
-                  <li className="px-5 py-3.5 text-sm" key={index}>
-                    <div className="flex items-center justify-between gap-3">
-                      <span>Position {index + 1}</span>
-                      <span className={position ? 'text-emerald-300' : 'text-(--muted)'}>
-                        {position ? position.state + ' · ' + position.quantity_btc + ' BTC' : positions ? 'Available' : '—'}
-                      </span>
-                    </div>
-                    {position && <p className="mt-1 text-xs text-(--muted)">Entry {money(position.entry_ngn)} · Cost {money(position.cost_ngn)}</p>}
-                    {position?.state === 'open' && <PositionTargetEditor key={position.id} position={position}
-                      csrf={status.csrf_token} onSaved={targets => setStatus(current => current && {
-                        ...current,
-                        open_positions: current.open_positions?.map(item => item.id === targets.id ? { ...item, ...targets } : item),
-                      })} />}
-                  </li>
-                )
-              })}
-            </ul>
-          </section>
-          <section className="panel p-5" aria-labelledby="strategy">
-            <h2 className="text-lg font-semibold" id="strategy">Dip and recovery</h2>
-            <dl className="mt-3 divide-y divide-(--line) text-sm">
+              <dl className="mt-4 grid grid-cols-3 gap-2 pt-3 text-sm">
+                {[['Bid', quote?.bid_ngn], ['Ask', quote?.ask_ngn], ['Spread', quote?.spread_ngn]].map(([label, value]) =>
+                  <div className="min-w-0" key={label}><dt>{label}</dt><dd className="metric-value font-semibold">{money(value)}</dd></div>)}
+              </dl>
+              <p className="secondary mt-3 text-sm">{error ? 'Last known quote' : feed ? feedLabels[feed] : 'Waiting for quote'}
+                {quote?.as_of && <> · <time dateTime={quote.as_of}>{dates.format(new Date(quote.as_of))}</time></>}</p>
+              {status.scheduled && <p className="secondary mt-1 text-sm">Last successful check {status.last_successful_check ? dates.format(new Date(status.last_successful_check)) : '—'}</p>}
+            </section>
+            <dl className="metrics">
               {[
-                ['Starting paper capital', money(status?.capital_ngn)],
-                ['Budget per position', money(status?.position_budget_ngn)],
-                ['Lookback', status ? status.lookback_minutes + ' min' : '—'],
-                ['Required pullback', percent(status.strategy?.pullback_percent)],
-                ['Required recovery', percent(status.strategy?.recovery_percent)],
-                ['Net target on new trades', percent(status.strategy?.net_target_percent)],
-                ['Simulated fee per side', percent(status?.fee_percent)],
+                ['Available paper cash', money(status.cash_ngn)],
+                ['Capital committed', money(status.reserved_ngn)],
+                ['BTC held', status.btc_balance ? status.btc_balance + ' BTC' : '—'],
+                ['Realized net profit', money(status.realized_profit_ngn)],
               ].map(([label, value]) => (
-                <div className="flex justify-between gap-4 py-3" key={label}>
-                  <dt className="text-(--muted)">{label}</dt>
-                  <dd className="font-medium tabular-nums">{value}</dd>
+                <div key={label} className="panel min-w-0 p-4">
+                  <dt className="text-sm text-(--muted)">{label}</dt>
+                  <dd className={'metric-value mt-2 text-xl font-semibold ' + (label === 'Realized net profit' ? profitClass(status.realized_profit_ngn) : '')}>{value}</dd>
                 </div>
               ))}
             </dl>
-          </section>
-        </div>
-        <section className="panel mt-5 overflow-hidden" aria-labelledby="trades">
-          <h2 id="trades" className="p-5 text-lg font-semibold">Completed trades</h2>
-          {trades?.length ? (
-            <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Recent completed trades">
-              <table className="w-full whitespace-nowrap text-left text-sm">
-                <thead className="border-y border-(--line) text-xs text-(--muted)">
-                  <tr>{['Closed', 'Slot', 'BTC', 'Entry', 'Exit', 'Fees', 'Exit spread', 'Net profit'].map(label => <th key={label} scope="col" className="px-4 py-3 font-medium">{label}</th>)}</tr>
-                </thead>
-                <tbody className="divide-y divide-(--line) tabular-nums">
-                  {trades.map(trade => (
-                    <tr key={trade.id}>
-                      {[
-                        dates.format(new Date(trade.closed_at)), trade.slot, trade.quantity_btc,
-                        money(trade.entry_ngn), money(trade.exit_ngn), money(trade.fees_ngn),
-                        money(trade.exit_spread_ngn), money(trade.profit_ngn),
-                      ].map((value, index) => <td key={index} className="px-4 py-3">{value}</td>)}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          </div>
+          <div className="details mt-4">
+            <section className="panel min-w-0 p-4" id="positions" aria-labelledby="positions-title">
+              <div className="mb-3 flex flex-wrap items-center gap-3">
+                <h2 className="text-lg font-semibold" id="positions-title">Position slots</h2>
+                <span className="pill">{positions ? positions.length + ' / 5 occupied' : 'Ledger unavailable'}</span>
+              </div>
+              <ul className="positions-grid">
+                {Array.from({ length: 5 }, (_, index) => {
+                  const position = positions?.find(item => item.slot === index + 1)
+                  return (
+                    <li className="position" key={index}>
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <h3 className="font-semibold">Position {index + 1}</h3>
+                        <span className={'pill ' + (position?.state === 'open' ? 'open' : '')}>{position?.state ?? (positions ? 'Available' : '—')}</span>
+                      </div>
+                      {position && <>
+                        <p className="mt-2 font-semibold tabular-nums">{position.quantity_btc} BTC</p>
+                        <dl className="mt-2 grid gap-1 text-sm">
+                          <div><dt className="text-(--muted)">Entry price</dt><dd>{money(position.entry_ngn)}</dd></div>
+                          <div><dt className="text-(--muted)">Committed</dt><dd>{money(position.cost_ngn)}</dd></div>
+                        </dl>
+                        {position.state === 'open' && <PositionTargetEditor key={position.id} position={position}
+                          csrf={status.csrf_token} onSaved={targets => setStatus(current => current && {
+                            ...current, open_positions: current.open_positions?.map(item => item.id === targets.id ? { ...item, ...targets } : item),
+                          })} />}
+                      </>}
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+            <div className="settings-stack space-y-4 max-[1120px]:space-y-0">
+              <CapitalAllocation status={status} onSaved={data => setStatus(current => current && { ...current, ...data })} />
+              <section className="panel p-4" id="strategy">
+                <h2 className="font-semibold">Dip and recovery</h2>
+                <dl className="mt-2 divide-y divide-(--line) text-sm">
+                  {[
+                    ['Starting paper capital', money(status.capital_ngn)],
+                    ['Lookback', status.lookback_minutes + ' min'],
+                    ['Required pullback', percent(status.strategy?.pullback_percent)],
+                    ['Required recovery', percent(status.strategy?.recovery_percent)],
+                    ['Net target on new trades', percent(status.strategy?.net_target_percent)],
+                    ['Fee per side', percent(status.fee_percent)],
+                  ].map(([label, value]) => <div className="flex justify-between gap-2 py-2" key={label}><dt className="text-(--muted)">{label}</dt><dd className="font-semibold">{value}</dd></div>)}
+                </dl>
+              </section>
             </div>
-          ) : <p className="border-t border-(--line) px-5 py-4 text-sm text-(--muted)">{trades ? 'No completed paper trades yet.' : 'Paper trade history is unavailable.'}</p>}
-        </section>
-      </main>
-    </>
+          </div>
+          <section className="panel mt-4 overflow-hidden" id="trades" aria-labelledby="trades-title">
+            <h2 id="trades-title" className="p-4 text-lg font-semibold">Completed trades</h2>
+            {trades?.length ? <div className="trade-scroll" tabIndex={0} role="region" aria-label="Recent completed trades">
+              <table className="w-full text-sm">
+                <thead><tr>{['Closed', 'Slot', 'BTC', 'Entry', 'Exit', 'Fees', 'Exit spread', 'Net profit'].map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
+                <tbody>{trades.map(trade => <tr key={trade.id}>
+                  <td>{dates.format(new Date(trade.closed_at))}</td><td>{trade.slot}</td><td>{trade.quantity_btc}</td>
+                  <td>{money(trade.entry_ngn)}</td><td>{money(trade.exit_ngn)}</td><td>{money(trade.fees_ngn)}</td>
+                  <td>{money(trade.exit_spread_ngn)}</td><td className={'font-semibold ' + profitClass(trade.profit_ngn)}>{money(trade.profit_ngn)}</td>
+                </tr>)}</tbody>
+              </table>
+            </div> : <p className="px-4 pb-4 text-sm text-(--muted)">{trades ? 'No completed paper trades yet.' : 'Paper trade history is unavailable.'}</p>}
+          </section>
+        </main>
+      </div>
+    </div>
   )
 }
 

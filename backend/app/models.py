@@ -35,12 +35,14 @@ class LoginSession(Base):
 class TradingSettings(Base):
     __tablename__ = "trading_settings"
     __table_args__ = (
+        CheckConstraint("authorized_capital_ngn > 0"),
         CheckConstraint("pullback_percent > 0 AND pullback_percent < 100"),
         CheckConstraint("recovery_percent > 0 AND recovery_percent < 100"),
         CheckConstraint("net_target_percent > 0 AND net_target_percent < 100"),
     )
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    authorized_capital_ngn: Mapped[Decimal] = mapped_column(Numeric(14, 2), server_default="100000")
     buying: Mapped[bool] = mapped_column(Boolean, server_default="false")
     selling: Mapped[bool] = mapped_column(Boolean, server_default="false")
     pullback_percent: Mapped[Decimal] = mapped_column(server_default="0.6")

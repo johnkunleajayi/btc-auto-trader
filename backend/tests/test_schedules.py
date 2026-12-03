@@ -202,3 +202,50 @@ class ScheduledTests(TestCase):
                 with self.assertRaises(PositionNotOpen):
                     change.result(timeout=5)
             self.assertEqual(len(self.snapshot(client)["trades"]), 1)
+
+    def test_capital_decrease_serializes_with_buy_and_blocks_future_exposure(self):
+        settings = Settings(_env_file=None, cron_secret="test-schedule-secret")
+        ledger = PaperLedger(self.engine, settings, lambda: self.now)
+        peer = PaperLedger(self.new_engine(), settings, lambda: self.now)
+        with self.client(self.engine) as client:
+            for mid in ("100000", "98000"):
+                self.advance(mid)
+                self.assertEqual(self.tick(client).status_code, 200)
+            self.advance("98500")
+            engine_locked, edit_started = Event(), Event()
+
+            def fetch():
+                engine_locked.set()
+                if not edit_started.wait(3):
+                    raise AssertionError("Concurrent edit was not started")
+                return self.order_book(None)
+
+            def reduce():
+                edit_started.set()
+                return peer.set_allocation(Decimal("10000"))
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                tick = workers.submit(ledger.scheduled_tick, int(self.slot.timestamp()), fetch)
+                self.assertTrue(engine_locked.wait(3))
+                change = workers.submit(reduce)
+                self.assertEqual(tick.result(timeout=5), "processed")
+                self.assertTrue(change.result(timeout=5)["allocation_overcommitted"])
+
+            first = self.snapshot(client)["open_positions"][0]
+            ledger.set_position_target(first["id"], Decimal("110000"))
+            for mid in ("95800", "96400"):
+                self.advance(mid)
+                self.tick(client)
+            status = self.snapshot(client)
+            self.assertEqual(status["decision"]["buying"], "authorized_capital_exceeded")
+            self.assertEqual(len(status["open_positions"]), 1)
+            self.assertEqual(status["open_positions"][0]["custom_target_ngn"], "110000.00")
+            with Session(self.engine) as session:
+                from app.models import Position
+                self.assertEqual(session.get(Position, first["id"]).budget_ngn, 20000)
+
+        with self.client(self.new_engine()) as restarted:
+            status = self.snapshot(restarted)
+            self.assertEqual(status["authorized_capital_ngn"], "10000.00")
+            self.assertEqual(status["position_budget_ngn"], "2000.00")
+            self.assertEqual(status["allocation_remaining_ngn"], "0.00")

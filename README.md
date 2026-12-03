@@ -59,3 +59,16 @@ From `backend`, install `requirements-dev.txt` and run `..\.venv\Scripts\python.
 4. Before rolling back to a backend that does not honor custom targets, stop automatic selling. Keep the additive column and its saved settings intact during code rollback.
 
 Target changes and paper fills use the same per-user database lock. A committed update applies to the next evaluation that obtains the lock. If a sale commits first, the target editor receives a conflict. Saving or resetting only updates the target. The scheduled engine still checks bid depth, fees and the global selling switch.
+
+## Deploy Phase 2 capital allocation
+
+The authorized cap is distinct from the paper ledger. A higher cap grants permission for future buys and does not fund the account. Future slot budgets are one fifth of the cap rounded down to the kobo. Each purchase also requires sufficient paper cash and room for its full fee-inclusive commitment. A lower cap leaves open positions and their budgets intact.
+
+After approval, rehearse on a separate database with the current schema. Confirm the intended Neon URL without exposing it, then run the following from backend with the project's Python environment:
+
+    ..\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+    ..\.venv\Scripts\python.exe -m alembic current
+    ..\.venv\Scripts\python.exe -m alembic upgrade head
+    ..\.venv\Scripts\python.exe -m alembic current
+
+Expect 0002_authorized_capital at head. Deploy the backend before the frontend, then verify the owner dashboard, saved allocation, and the next scheduled PAPER run. Keep the additive column on rollback. Stop buying first if rolling back to a release that does not enforce the saved cap.

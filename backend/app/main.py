@@ -15,7 +15,7 @@ from .config import PILOT_CAPITAL, POSITION_LIMIT, SCHEDULE_NAME, SCHEDULE_SECON
 from .db import database_engine
 from .exchange import BTC_NGN, QuidaxMarketData
 from .monitor import PaperMonitor
-from .paper import PaperLedger, PositionNotOpen
+from .paper import PaperLedger, PositionNotOpen, minimum_allocation
 
 
 class ControlUpdate(BaseModel):
@@ -25,6 +25,10 @@ class ControlUpdate(BaseModel):
 
 class SellTargetUpdate(BaseModel):
     target_ngn: StrictStr = Field(pattern=r"^[0-9]{1,12}(?:\.[0-9]{1,2})?$")
+
+
+class AllocationUpdate(BaseModel):
+    authorized_capital_ngn: StrictStr = Field(pattern=r"^[0-9]{1,12}(?:\.[0-9]{1,2})?$")
 
 
 def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda: datetime.now(UTC)) -> FastAPI:
@@ -92,6 +96,20 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
     def reset_target(request: Request, position_id: int):
         return change_target(request, position_id, None)
 
+    @app.put("/api/capital-allocation")
+    def update_allocation(request: Request, change: AllocationUpdate):
+        user_id = auth.require(request, csrf=True)
+        amount = Decimal(change.authorized_capital_ngn)
+        minimum = minimum_allocation(settings.paper_fee_percent / 100)
+        if not minimum <= amount < Decimal("1000000000000"):
+            raise HTTPException(422, f"Allocation must be at least ₦{minimum:,.2f} and below ₦1 trillion")
+        try:
+            return PaperLedger(engine, settings, clock, user_id=user_id).set_allocation(amount)
+        except PermissionError:
+            raise HTTPException(403, "Owner access required") from None
+        except SQLAlchemyError:
+            raise HTTPException(503, "Capital allocation unavailable") from None
+
     @app.get("/api/health")
     def health():
         return {"status": "ok", "mode": settings.trading_mode}
@@ -123,8 +141,6 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
             result = ledger.scheduled_tick(slot, lambda: monitor.exchange.order_book(BTC_NGN))
         except SQLAlchemyError:
             raise HTTPException(503, "Paper database unavailable") from None
-        if result == "capital_mismatch":
-            raise HTTPException(409, "Existing paper ledger capital differs from the pilot capital")
         if result == "market_unavailable":
             raise HTTPException(503, "Fresh Quidax depth unavailable")
         return {"status": result}

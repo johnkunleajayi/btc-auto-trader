@@ -138,3 +138,23 @@ class OwnerTests(TestCase):
             self.assertEqual(reset.status_code, 200)
             self.assertIsNone(reset.json()["custom_target_ngn"])
             self.assertEqual(reset.json()["effective_target_ngn"], "82215181.63")
+
+    def test_capital_allocation_is_owner_only_and_independent_of_cash(self):
+        with self.client() as client:
+            url = "/api/capital-allocation"
+            data = {"authorized_capital_ngn": "250000.03"}
+            self.assertEqual(client.put(url, json=data).status_code, 401)
+            self.login(client)
+            status = client.get("/api/status").json()
+            self.assertEqual(status["authorized_capital_ngn"], "100000.00")
+            self.assertEqual(client.put(url, json=data).status_code, 403)
+            headers = {"Origin": ORIGIN, "X-CSRF-Token": status["csrf_token"]}
+            for value in ("5012.49", "NaN", "-10000", "250000.001", 250000, "1000000000000"):
+                self.assertEqual(client.put(url, json={"authorized_capital_ngn": value}, headers=headers).status_code, 422)
+            response = client.put(url, json=data, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["position_budget_ngn"], "50000.00")
+            updated = client.get("/api/status").json()
+            self.assertEqual(updated["authorized_capital_ngn"], "250000.03")
+            self.assertEqual(updated["cash_ngn"], status["cash_ngn"])
+            self.assertFalse(updated["controls"]["buying"])

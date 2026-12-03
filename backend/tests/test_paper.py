@@ -30,7 +30,7 @@ class PaperTests(TestCase):
         with Session(self.engine) as session, session.begin():
             session.add(User(id=1, email=OWNER_EMAIL, role="owner", active=True))
             session.flush()
-            session.add(TradingSettings(user_id=1, buying=True, selling=True, pullback_percent=2, recovery_percent=0.5))
+            session.add(TradingSettings(user_id=1, authorized_capital_ngn=10000, buying=True, selling=True, pullback_percent=2, recovery_percent=0.5))
 
     def connect(self):
         self.engine = create_engine(self.url)

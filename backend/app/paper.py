@@ -15,10 +15,24 @@ KOBO = Decimal("0.01")
 SATOSHI = Decimal("0.00000001")
 PRICE_PRECISION = Decimal("0.0000000001")
 ACTIVE = ("pending", "open", "closing")
+MIN_ORDER_NGN = Decimal("1000")
 
 
 def cash(value: Decimal, rounding: str = ROUND_DOWN) -> Decimal:
     return value.quantize(KOBO, rounding=rounding)
+
+
+def minimum_allocation(fee_rate: Decimal) -> Decimal:
+    return POSITION_LIMIT * (MIN_ORDER_NGN + cash(MIN_ORDER_NGN * fee_rate, ROUND_UP))
+
+
+def allocation_details(authorized: Decimal, committed: Decimal) -> dict:
+    return {
+        "authorized_capital_ngn": format(authorized, ".2f"),
+        "position_budget_ngn": format(cash(authorized / POSITION_LIMIT), ".2f"),
+        "allocation_remaining_ngn": format(max(ZERO, authorized - committed), ".2f"),
+        "allocation_overcommitted": committed > authorized,
+    }
 
 
 def recovery_signal(prices: list[Decimal], dip: Decimal, recovery: Decimal) -> bool:
@@ -98,8 +112,6 @@ class PaperLedger:
                 return "duplicate_or_old"
             if not 0 <= self.clock().timestamp() - slot < 2 * SCHEDULE_SECONDS:
                 return "expired"
-            if state.capital_ngn is not None and state.capital_ngn != PILOT_CAPITAL:
-                return "capital_mismatch"
             if schedule is None or slot - schedule.last_slot > SCHEDULE_SECONDS:
                 state.samples = []
             if schedule is None:
@@ -183,7 +195,7 @@ class PaperLedger:
             else:
                 buying = self._buy(
                     session, book, state.capital_ngn or ZERO, active, fee_rate,
-                    controls.net_target_percent,
+                    controls.net_target_percent, controls.authorized_capital_ngn,
                 )
                 if buying == "bought":
                     state.samples = [current]
@@ -209,6 +221,22 @@ class PaperLedger:
                 session.add(controls)
             setattr(controls, side, enabled)
             return {"buying": controls.buying, "selling": controls.selling}
+
+    def set_allocation(self, authorized: Decimal) -> dict:
+        with Session(self.engine) as session, session.begin():
+            self._locked_state(session)
+            user = session.get(User, self.user_id)
+            if user is None or not user.active or user.role != "owner":
+                raise PermissionError
+            controls = session.get(TradingSettings, self.user_id)
+            if controls is None:
+                controls = TradingSettings(user_id=self.user_id, buying=False, selling=False)
+                session.add(controls)
+            controls.authorized_capital_ngn = authorized
+            committed = session.scalar(select(func.coalesce(func.sum(Position.reserved_ngn), 0)).where(
+                Position.user_id == self.user_id, Position.state.in_(ACTIVE),
+            ))
+            return allocation_details(authorized, committed)
 
     def set_position_target(self, position_id: int, target: Decimal | None) -> dict:
         with Session(self.engine) as session, session.begin():
@@ -243,16 +271,16 @@ class PaperLedger:
             best_ask_ngn=book.asks[0][0], spread_ngn=book.spread,
         ))
 
-    def _buy(self, session, book, capital, active, fee_rate, net_target_percent):
+    def _buy(self, session, book, capital, active, fee_rate, net_target_percent, authorized):
         used = {position.slot for position in active if position.state in ACTIVE}
         slot = next((slot for slot in range(1, POSITION_LIMIT + 1) if slot not in used), None)
         if slot is None:
             return "all_slots_occupied"
-        budget = cash(capital / POSITION_LIMIT)
-        profit = self._realized_profit(session)
-        available = capital + profit - sum(position.reserved_ngn for position in active)
-        if budget <= 0 or available < budget:
-            return "insufficient_cash"
+        budget = cash(authorized / POSITION_LIMIT)
+        committed = sum((position.reserved_ngn for position in active), ZERO)
+        available = capital + self._realized_profit(session) - committed
+        if budget < MIN_ORDER_NGN + cash(MIN_ORDER_NGN * fee_rate, ROUND_UP):
+            return "below_exchange_minimum"
         gross_limit = cash(budget / (1 + fee_rate))
         ask_limit = book.bids[0][0] + book.midpoint * self.settings.max_spread_percent / 100
         eligible_asks = tuple(level for level in book.asks if level[0] <= ask_limit)
@@ -262,8 +290,12 @@ class PaperLedger:
         quantity, raw_cost = fill
         gross = cash(raw_cost, ROUND_UP)
         fee = cash(gross * fee_rate, ROUND_UP)
-        if gross + fee > budget:
+        if raw_cost < MIN_ORDER_NGN:
+            return "below_exchange_minimum"
+        if gross + fee > budget or gross + fee > available:
             return "insufficient_cash"
+        if committed + gross + fee > authorized:
+            return "authorized_capital_exceeded"
         average = (raw_cost / quantity).quantize(PRICE_PRECISION)
         net_required = gross + fee + cash((gross + fee) * net_target_percent / 100, ROUND_UP)
         # One extra kobo covers rounding the exit fee upward.
@@ -367,7 +399,10 @@ class PaperLedger:
                 "decision": {"buying": decision.buying, "selling": decision.selling} if decision else None,
                 **(self._scheduled_status(schedule) if self.settings.scheduled else {}),
                 "capital_ngn": format(capital, ".2f"),
-                "position_budget_ngn": format(cash(capital / POSITION_LIMIT), ".2f"),
+                **allocation_details(
+                    controls.authorized_capital_ngn if controls else PILOT_CAPITAL, reserved,
+                ),
+                "minimum_allocation_ngn": format(minimum_allocation(self.settings.paper_fee_percent / 100), ".2f"),
                 "cash_ngn": format(capital + profit - reserved, ".2f"),
                 "reserved_ngn": format(reserved, ".2f"),
                 "btc_balance": format(sum((p.quantity_btc for p in positions), ZERO), ".8f"),
