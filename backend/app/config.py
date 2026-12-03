@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     session_secret: SecretStr = SecretStr("")
     cron_secret: SecretStr = SecretStr("")
     database_url: SecretStr = SecretStr("")
+    quidax_credential_key: SecretStr = SecretStr("")
     quidax_api_key: SecretStr = SecretStr("")
     frontend_origin: str = "http://localhost:5173"
 

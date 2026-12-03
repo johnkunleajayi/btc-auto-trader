@@ -1,3 +1,4 @@
+import ExchangeConnection from "./ExchangeConnection"
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
@@ -167,7 +168,7 @@ function PositionTargetEditor({ position, csrf, onSaved }: {
   )
 }
 
-const sections = [['overview', 'Overview'], ['capital', 'Trading Capital'], ['positions', 'Positions'], ['strategy', 'Strategy'], ['trades', 'Trade History']]
+const sections = [['overview', 'Overview'], ['capital', 'Trading Capital'], ['positions', 'Positions'], ['strategy', 'Strategy'], ['trades', 'Trade History'], ['exchange', 'Exchange Connection']]
 
 function DashboardNavigation() {
   const [active, setActive] = useState(() => window.location.hash.slice(1) || 'overview')
@@ -496,6 +497,7 @@ function App() {
               </table>
             </div> : <p className="px-4 pb-4 text-sm text-(--muted)">{trades ? 'No completed paper trades yet.' : 'Paper trade history is unavailable.'}</p>}
           </section>
+          <ExchangeConnection csrf={status.csrf_token} />
         </main>
       </div>
     </div>

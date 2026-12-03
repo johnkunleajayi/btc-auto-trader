@@ -35,7 +35,7 @@ class FoundationTests(unittest.TestCase):
             Settings(_env_file=None, dip_percent=0)
 
     def test_postgres_schema_and_order_guards(self):
-        self.assertEqual(set(Base.metadata.tables), {"positions", "orders", "trade_history", "paper_state", "paper_fills", "paper_schedule", "users", "login_sessions", "trading_settings", "signal_decisions"})
+        self.assertEqual(set(Base.metadata.tables), {"positions", "orders", "trade_history", "paper_state", "paper_fills", "paper_schedule", "users", "login_sessions", "trading_settings", "signal_decisions", "exchange_accounts"})
         dialect = postgresql.dialect()
         for table in Base.metadata.sorted_tables:
             self.assertIn("CREATE TABLE", str(CreateTable(table).compile(dialect=dialect)))

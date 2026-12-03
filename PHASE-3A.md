@@ -1,0 +1,11 @@
+# Phase 3A
+
+Google OIDC verifies and pins the subject to the existing owner account. Email remains an access policy. Internal user IDs own sessions, settings, positions, signals and paper state. Orders and trades inherit their owner through their required position foreign key. The paper scheduler remains bound to the existing owner. No ownership values need to be rewritten: existing orders and trades resolve deterministically through their positions, and existing paper settings, state and positions already carry their account identity.
+
+Add one user-keyed table for encrypted Quidax credentials, balance snapshots, request cooldown and future capital settings. Existing users begin disconnected with no future allocation. Keep the adapter GET-only and separate from paper execution. Validate a proposed capital ceiling against wallet availability, public spot depth, documented BTC/NGN order precision, minimum notional and the published taker fee. Revalidate everything before any future live implementation. Withdrawal permission remains unverified and live execution remains disabled.
+
+Sources: [Wallet API](https://docs.quidax.io/reference/fetch-user-wallet), [Rate limits](https://docs.quidax.io/docs/security), [Order precision](https://docs.quidax.io/docs/order-precision), [Spot fees](https://support.quidax.io/hc/en-us/articles/360016166012-What-fees-does-Quidax-charge).
+
+## Later rollout
+
+Test on a disposable PostgreSQL copy first. The Alembic revisions assume an existing application schema. Inspect the current revision and confirm legacy columns against the existing migration instructions in README before stamping or upgrading. Back up the production database, configure a server-only `QUIDAX_CREDENTIAL_KEY` (base64-encoded 32 random bytes), then run `..\.venv\Scripts\python.exe -m alembic upgrade head` from the backend directory with the explicitly approved target DATABASE_URL. Confirm the new table and unchanged paper records before deploying the backend followed by the frontend. A previous application build can run with the additive table in place. To rotate the encryption key in this phase, disconnect saved credentials first, replace the environment key, then reconnect. Revoke compromised or unused credentials in Quidax directly.

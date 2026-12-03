@@ -5,3 +5,4 @@ SQLAlchemy>=2.0.41,<2.1
 psycopg[binary]>=3.2.10,<4
 google-auth[requests]>=2.40,<3
 itsdangerous>=2.2,<3
+cryptography>=44,<51

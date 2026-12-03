@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, JSON, Boolean, Numeric, String, func, text
+from sqlalchemy import LargeBinary, BigInteger, CheckConstraint, DateTime, ForeignKey, Index, JSON, Boolean, Numeric, String, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -165,3 +165,16 @@ class PaperSchedule(Base):
     result: Mapped[str] = mapped_column(String(24))
     checked_at_ms: Mapped[int | None] = mapped_column(BigInteger)
     quote: Mapped[dict[str, str] | None] = mapped_column(JSON)
+
+
+class ExchangeAccount(Base):
+    __tablename__ = "exchange_accounts"
+    __table_args__ = (CheckConstraint("live_capital_ngn >= 20000", name="exchange_min_live_capital"),)
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    credential: Mapped[bytes | None] = mapped_column(LargeBinary)
+    balances: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_request_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(32), default="disconnected")
+    live_capital_ngn: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
