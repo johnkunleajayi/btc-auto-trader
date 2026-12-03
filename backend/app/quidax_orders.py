@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, DecimalException
 from http.client import HTTPException
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener
 
@@ -84,6 +85,26 @@ class QuidaxOrders:
     def terminal_fills(self, key, order, *, recovery_at=None):
         expected_id = identifier(order.exchange_id)
         data = self.request(key, f"{ORDERS}/{expected_id}")
+        return self.parse_terminal_fills(data, order, recovery_at=recovery_at)
+
+    def historic_fills(self, key, order_id, side):
+        order_id = identifier(order_id)
+        data = self.request(key, f"{ORDERS}/{order_id}")
+        try:
+            if data["order_type"] != "limit":
+                raise ValueError
+            order = SimpleNamespace(exchange_id=order_id, side=side,
+                                    quantity=amount(data["origin_volume"], "BTC"),
+                                    limit_price=amount(data["price"], "NGN"))
+            fills = self.parse_terminal_fills(data, order)
+            if not fills:
+                raise ValueError
+            return fills
+        except (KeyError, TypeError, ValueError, DecimalException):
+            raise UncertainOrder("A filled terminal BTC/NGN limit order is required") from None
+
+    def parse_terminal_fills(self, data, order, *, recovery_at=None):
+        expected_id = identifier(order.exchange_id)
         try:
             if (data["id"] != expected_id or data["market"]["id"] != "btcngn"
                     or data["side"] != order.side or amount(data["origin_volume"], "BTC") != order.quantity

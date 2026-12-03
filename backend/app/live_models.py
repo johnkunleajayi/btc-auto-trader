@@ -19,6 +19,18 @@ class LiveAccount(Base):
     samples: Mapped[list] = mapped_column(JSON, default=list)
 
 
+class LivePreflight(Base):
+    __tablename__ = "live_preflights"
+    __table_args__ = (CheckConstraint("fee_percent >= 0 AND fee_percent < 100"),)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    credential_digest: Mapped[str] = mapped_column(String(64))
+    permission_attested_at: Mapped[datetime | None]
+    fee_percent: Mapped[Decimal | None] = mapped_column(Numeric(8, 6))
+    fee_verified_at: Mapped[datetime | None]
+    buy_evidence_id: Mapped[str | None] = mapped_column(String(128))
+    sell_evidence_id: Mapped[str | None] = mapped_column(String(128))
+
+
 class LivePosition(Base):
     __tablename__ = "live_positions"
     __table_args__ = (CheckConstraint("slot BETWEEN 1 AND 5"),)

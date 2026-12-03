@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from .config import POSITION_LIMIT, SCHEDULE_SECONDS
 from .exchange import MarketDataError
 from .exchange_accounts import credential_cipher, field, fields, slot_budget, unseal
-from .live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
+from .live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition, LivePreflight
 from .live_rules import MIN_CAPITAL, fetch_trading_rules
 from .models import ExchangeAccount, OWNER_EMAIL, OWNER_ID, TradingSettings, User
 from .paper import recovery_signal
@@ -94,27 +94,30 @@ class LiveTrader:
         except (InvalidTag, HTTPException, ValueError):
             return None
 
-    def verified_fee(self, key):
-        fingerprint = self.settings.quidax_live_verified_key_sha256.get_secret_value()
-        fee = self.settings.quidax_live_fee_percent
-        if key and fee is not None and compare_digest(sha256(key.encode()).hexdigest(), fingerprint):
-            return fee / 100
+    def current_preflight(self, session, user_id, account):
+        record = session.get(LivePreflight, user_id)
+        if record and account and account.credential and compare_digest(
+            record.credential_digest, sha256(account.credential).hexdigest()
+        ):
+            return record
         return None
 
-    def activation_blockers(self, session, user_id, account):
+    def verified_fee(self, record):
+        if (record and record.permission_attested_at and record.fee_verified_at
+                and record.buy_evidence_id and record.sell_evidence_id and record.fee_percent is not None):
+            return record.fee_percent / 100
+        return None
+
+    def activation_blockers(self, session, user_id, account, record):
         blockers = []
-        key = self.credential(account)
-        if not account or account.status != "verified" or not key:
+        if not account or account.status != "verified" or not self.credential(account):
             blockers.append("Verify the Quidax connection and check that the saved key can be decrypted.")
         if account is None or (account.live_capital_ngn or 0) < MIN_CAPITAL:
             blockers.append("Save at least ₦20,000 in authorized live capital.")
-        fingerprint = self.settings.quidax_live_verified_key_sha256.get_secret_value()
-        if not fingerprint:
-            blockers.append("BTC/NGN order permission for this key still needs operator verification.")
-        elif key and not compare_digest(sha256(key.encode()).hexdigest(), fingerprint):
-            blockers.append("The saved Quidax key does not match the verified live key.")
-        if self.settings.quidax_live_fee_percent is None:
-            blockers.append("Set the verified maximum NGN spot fee before activating.")
+        if not record or not record.permission_attested_at:
+            blockers.append("Attest that the saved key has BTC/NGN order-write permission confirmed outside this app.")
+        if not record or not record.fee_verified_at or record.fee_percent is None:
+            blockers.append("Save a confirmed maximum NGN spot fee and verify actual NGN fills from a buy and a sell.")
         if session.get(TradingSettings, user_id) is None:
             blockers.append("The owner's trading strategy settings are unavailable.")
         if session.scalar(pending_orders(user_id).limit(1)):
@@ -150,7 +153,7 @@ class LiveTrader:
                 state.samples = []
             state.last_slot = schedule_slot
             key = self.credential(account)
-            fee_rate = self.verified_fee(key)
+            fee_rate = self.verified_fee(self.current_preflight(session, OWNER_ID, account))
             if fee_rate is None or account.status != "verified" or (account.live_capital_ngn or 0) < MIN_CAPITAL:
                 state.stopped = True
                 return "account_unverified"
@@ -205,7 +208,8 @@ class LiveTrader:
             ))
             if (not user or not user.active or user.role != "owner" or user.email != OWNER_EMAIL or not user.google_sub
                     or not state or not state.enabled or state.stopped or not self.fresh(book)
-                    or self.credential(account) != key or self.verified_fee(key) != fee_rate
+                    or self.credential(account) != key
+                    or self.verified_fee(self.current_preflight(session, OWNER_ID, account)) != fee_rate
                     or account.status != "verified" or (account.live_capital_ngn or 0) < MIN_CAPITAL
                     or (order.side == "buy" and (order.reserve > slot_budget(account.live_capital_ngn)
                                               or committed + order.reserve > account.live_capital_ngn))):
@@ -282,9 +286,10 @@ def live_router(auth, trader):
                     session.add(state)
                 if enable:
                     account = session.get(ExchangeAccount, user_id)
-                    blockers = trader.activation_blockers(session, user_id, account)
+                    record = trader.current_preflight(session, user_id, account)
+                    blockers = trader.activation_blockers(session, user_id, account, record)
                     key = trader.credential(account)
-                    if blockers or trader.verified_fee(key) is None:
+                    if blockers or trader.verified_fee(record) is None:
                         raise HTTPException(409, " ".join(blockers) or "The saved key and fee ceiling are not verified.")
                     try:
                         trader.orders.verify_order_read(key)
@@ -311,11 +316,15 @@ def live_router(auth, trader):
                                          .order_by(LiveOrder.created_at.desc()).limit(20)).all()
                 account = session.get(ExchangeAccount, user_id)
                 capital = account.live_capital_ngn if account and account.live_capital_ngn is not None else Decimal(0)
-                blockers = trader.activation_blockers(session, user_id, account)
+                record = trader.current_preflight(session, user_id, account)
+                blockers = trader.activation_blockers(session, user_id, account, record)
                 return {
                     "mode": ("disabled" if state is None else "stopped") if not state or not state.enabled or state.stopped
-                            else ("stopped" if trader.verified_fee(trader.credential(account)) is None else "active"),
+                            else ("stopped" if trader.verified_fee(record) is None or not trader.credential(account) or account.status != "verified" else "active"),
                     "activation_blockers": blockers,
+                    "permission_attested": bool(record and record.permission_attested_at),
+                    "verified_max_fee_percent": (str(record.fee_percent.normalize())
+                                                 if record and record.fee_verified_at and record.fee_percent is not None else None),
                     "authorized_capital_ngn": str(capital),
                     "slot_budget_ngn": str(slot_budget(capital)),
                     "enabled": bool(state and state.enabled), "stopped": not state or state.stopped or not state.enabled,
@@ -333,6 +342,70 @@ def live_router(auth, trader):
                 }
         except SQLAlchemyError:
             raise HTTPException(503, "Live status unavailable") from None
+
+    def save_preflight(user_id, fee=None, buy_id=None, sell_id=None):
+        try:
+            with Session(trader.engine) as session, session.begin(), localcontext() as context:
+                context.prec = 64
+                locked_user(session, user_id)
+                live = session.get(LiveAccount, user_id)
+                if live and live.enabled and not live.stopped:
+                    raise HTTPException(409, "Stop live trading before changing preflight settings.")
+                account = session.get(ExchangeAccount, user_id)
+                key = trader.credential(account)
+                if not key or account.status != "verified":
+                    raise HTTPException(409, "Verify the Quidax connection before running preflight.")
+                record = session.get(LivePreflight, user_id)
+                digest = sha256(account.credential).hexdigest()
+                if record is None:
+                    record = LivePreflight(user_id=user_id, credential_digest=digest)
+                    session.add(record)
+                elif not compare_digest(record.credential_digest, digest):
+                    record.credential_digest = digest
+                    record.permission_attested_at = record.fee_verified_at = record.fee_percent = None
+                    record.buy_evidence_id = record.sell_evidence_id = None
+                if fee is None:
+                    record.permission_attested_at = trader.clock()
+                    return {"permission": "owner_attested"}
+                if buy_id == sell_id:
+                    raise HTTPException(422, "Provide separate filled Quidax buy and sell order IDs.")
+                try:
+                    rules = fetch_trading_rules()
+                except MarketDataError:
+                    raise HTTPException(503, "Could not verify Quidax quote precision for fee accounting.") from None
+                quote_step = Decimal(1).scaleb(-rules.quote_precision)
+                for order_id, side in ((buy_id, "buy"), (sell_id, "sell")):
+                    try:
+                        fills = trader.orders.historic_fills(key, order_id, side)
+                    except UncertainOrder as error:
+                        raise HTTPException(409, f"{side.title()} evidence: " + ORDER_READ_ERRORS.get(
+                            error.category, "A filled terminal BTC/NGN limit order with NGN fees is required."
+                        )) from None
+                    gross = sum(fill.gross for fill in fills)
+                    if sum(fill.fee for fill in fills) > reserve_fee(gross, fee / 100, quote_step):
+                        raise HTTPException(422, f"{side.title()} fees exceed the configured maximum, including quote rounding.")
+                record.fee_percent = fee
+                record.fee_verified_at = trader.clock()
+                record.buy_evidence_id, record.sell_evidence_id = buy_id, sell_id
+                return {"fee_evidence": "verified"}
+        except SQLAlchemyError:
+            raise HTTPException(503, "Live preflight unavailable") from None
+
+    @router.post("/preflight/permission")
+    async def attest_permission(request: Request):
+        user_id = await run_in_threadpool(auth.require, request, csrf=True)
+        await field(request, "confirmation", "I CONFIRMED BTC/NGN ORDER PERMISSION")
+        return await run_in_threadpool(save_preflight, user_id)
+
+    @router.put("/preflight/fees")
+    async def verify_fees(request: Request):
+        user_id = await run_in_threadpool(auth.require, request, csrf=True)
+        _, amount, buy_id, sell_id = await fields(
+            request, confirmation="I CONFIRMED THE MAXIMUM NGN SPOT FEE",
+            fee_percent=r"[0-9]{1,2}(?:\.[0-9]{1,6})?",
+            buy_order_id=r"[a-zA-Z0-9_-]{1,128}", sell_order_id=r"[a-zA-Z0-9_-]{1,128}",
+        )
+        return await run_in_threadpool(save_preflight, user_id, Decimal(amount), buy_id, sell_id)
 
     @router.post("/activate")
     async def activate(request: Request):
