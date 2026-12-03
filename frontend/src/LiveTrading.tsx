@@ -3,8 +3,13 @@ import { useEffect, useState } from 'react'
 type LiveStatus = {
   enabled: boolean
   stopped: boolean
+  mode: "disabled" | "stopped" | "active"
+  authorized_capital_ngn: string
+  slot_budget_ngn: string
+  activation_blockers: string[]
   positions: { slot: number; quantity: string; cost: string }[]
-  orders: { slot: number; side: string; state: string; realized_profit: string | null }[]
+  orders: { id: string; exchange_id: string | null; slot: number; side: string; state: string;
+    quantity: string; limit_price: string; warning: string | null; realized_profit: string | null }[]
 }
 
 const root = '/api/exchange/live'
@@ -14,6 +19,8 @@ const money = new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN
 export default function LiveTrading({ csrf }: { csrf: string }) {
   const [status, setStatus] = useState<LiveStatus>()
   const [confirmation, setConfirmation] = useState('')
+  const [orderId, setOrderId] = useState('')
+  const [recovery, setRecovery] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
 
@@ -31,20 +38,26 @@ export default function LiveTrading({ csrf }: { csrf: string }) {
     return () => controller.abort()
   }, [])
 
-  async function change(enable: boolean) {
+  async function change(action: 'activate' | 'stop' | 'recover', body?: object) {
     setBusy(true)
     setMessage('')
     try {
-      const response = await fetch(root + (enable ? '/activate' : '/stop'), {
+      const response = await fetch(root + '/' + action, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-        body: enable ? JSON.stringify({ confirmation }) : undefined,
+        body: body ? JSON.stringify(body) : undefined,
       })
       const result = await response.json()
       if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Live control unavailable.')
       setConfirmation('')
-      setStatus(current => current && { ...current, ...result })
-      setMessage(enable ? 'Live trading enabled.' : 'Live trading stopped.')
+      setOrderId('')
+      setRecovery('')
+      if (action !== 'recover') {
+        setStatus(current => current && { ...current, ...result, mode: action === 'activate' ? 'active' : 'stopped' })
+      }
+      setMessage(action === 'activate' ? 'Live trading enabled.' : action === 'stop'
+        ? 'Live trading stopped.' : 'Order reconciled. Live trading remains stopped.')
+      try { await refresh() } catch { setMessage('Action saved. Refresh failed. Check live status again.') }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Live control unavailable.')
     } finally {
@@ -52,23 +65,51 @@ export default function LiveTrading({ csrf }: { csrf: string }) {
     }
   }
 
-  const outstanding = status?.orders.some(order => ['claimed', 'submitted', 'unknown'].includes(order.state))
+  const unresolved = status?.orders.find(order => !order.exchange_id && ['claimed', 'unknown'].includes(order.state))
+  const blockers = status?.activation_blockers ?? []
+  const recoveryPhrase = 'I VERIFIED THIS EXACT ORDER IN QUIDAX'
   return (
     <section aria-labelledby="live-trading-title">
       <h3 id="live-trading-title">Live Trading · Real Money</h3>
-      <p><strong>{!status ? 'Status unavailable' : status.stopped ? 'STOPPED' : 'ENABLED'}</strong></p>
+      <p><strong>{status?.mode?.toUpperCase() ?? 'Status unavailable'}</strong></p>
       <p>Live positions and orders use your Quidax account and are separate from Paper Trading. Limit orders can remain open at Quidax after a stop. Check outstanding orders directly on Quidax.</p>
       {status && <>
+        <p>Authorized live capital <strong>{status.authorized_capital_ngn == null ? '—' : money.format(Number(status.authorized_capital_ngn))}</strong>
+          {' · Per slot '}{status.slot_budget_ngn == null ? '—' : money.format(Number(status.slot_budget_ngn))}</p>
         <p>{status.positions.length} / 5 live positions</p>
         {status.positions.map(position => <p key={position.slot}>Slot {position.slot}: {position.quantity} BTC · {money.format(Number(position.cost))} committed</p>)}
-        {status.orders.map((order, index) => <p key={index}>Slot {order.slot} · {order.side} · {order.state}
-          {order.realized_profit !== null && ' · Net ' + money.format(Number(order.realized_profit))}</p>)}
-        <button className="button" type="button" disabled={busy} onClick={() => void change(false)}>Emergency Stop Live Trading</button>
+        {status.orders.map(order => <div key={order.id}>
+          <p>Slot {order.slot} · {order.side} · {order.state} · {order.quantity} BTC
+            {' · Limit '}{money.format(Number(order.limit_price))}
+            {order.exchange_id && ' · Quidax ID ' + order.exchange_id}
+            {order.realized_profit !== null && ' · Net ' + money.format(Number(order.realized_profit))}</p>
+          {order.warning && <p role="status">{order.warning}</p>}
+        </div>)}
+        <button className="button" type="button" disabled={busy} onClick={() => void change('stop')}>Emergency Stop Live Trading</button>
         <button className="button" type="button" disabled={busy}
           onClick={() => void refresh().catch(() => setMessage('Live status unavailable.'))}>Refresh Live Status</button>
-        {status.stopped && !outstanding && <form className="exchange-form" onSubmit={event => {
+        {status.mode !== 'active' && blockers.length > 0 && (
+          <ul>{blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul>
+        )}
+        {status.mode !== 'active' && unresolved && <form className="exchange-form" onSubmit={event => {
           event.preventDefault()
-          if (confirmation === confirm) void change(true)
+          if (recovery === recoveryPhrase) void change('recover', {
+            claim_id: unresolved.id, exchange_id: orderId.trim(), confirmation: recovery,
+          })
+        }}>
+          <label htmlFor="live-recovery-id">Verified terminal Quidax order ID for slot {unresolved.slot}</label>
+          <input id="live-recovery-id" value={orderId} onChange={event => setOrderId(event.target.value)}
+            required maxLength={128} autoComplete="off" disabled={busy} />
+          <label htmlFor="live-recovery-confirm">After checking the exact order in Quidax, type {recoveryPhrase}.</label>
+          <input id="live-recovery-confirm" value={recovery} onChange={event => setRecovery(event.target.value)}
+            autoComplete="off" disabled={busy} />
+          <button className="button" disabled={busy || recovery !== recoveryPhrase || !orderId.trim()}>
+            Reconcile Existing Order
+          </button>
+        </form>}
+        {status.mode && status.mode !== 'active' && blockers.length === 0 && <form className="exchange-form" onSubmit={event => {
+          event.preventDefault()
+          if (confirmation === confirm) void change('activate', { confirmation })
         }}>
           <label htmlFor="live-confirmation">Type {confirm} to authorize real orders and accept the risk of loss.</label>
           <input id="live-confirmation" value={confirmation} autoComplete="off"

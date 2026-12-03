@@ -5,6 +5,7 @@ from hashlib import sha256
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -71,6 +72,70 @@ class TradingTests(TestCase):
             self.assertEqual(response.json(), {"enabled": True, "stopped": False})
             self.assertEqual(client.post(ROOT + "/stop").status_code, 403)
             self.assertTrue(client.post(ROOT + "/stop", headers=headers).json()["stopped"])
+
+    def test_activation_reports_distinct_blockers_and_read_permission_error(self):
+        self.configure(False)
+        with self.client() as client:
+            self.login(client)
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            self.assertEqual(client.get(ROOT).json()["mode"], "disabled")
+            self.assertEqual(client.get(ROOT).json()["authorized_capital_ngn"], "20000.00")
+            self.assertEqual(client.get(ROOT).json()["slot_budget_ngn"], "4000.00")
+            fingerprint = self.settings.quidax_live_verified_key_sha256
+            self.settings.quidax_live_verified_key_sha256 = type(fingerprint)("")
+            self.assertIn("operator verification", " ".join(client.get(ROOT).json()["activation_blockers"]))
+            self.settings.quidax_live_verified_key_sha256 = fingerprint
+            with patch("app.quidax_orders.QuidaxOrders.verify_order_read",
+                       side_effect=UncertainOrder(category="forbidden")):
+                response = client.post(ROOT + "/activate", headers=headers,
+                                       json={"confirmation": "ENABLE REAL MONEY TRADING"})
+            self.assertEqual(response.status_code, 409)
+            self.assertIn("403", response.json()["detail"])
+
+    def test_recovery_requires_csrf_and_verified_terminal_response(self):
+        self.configure(True)
+        claim = str(uuid4())
+        with Session(self.engine) as session, session.begin():
+            state = session.get(LiveAccount, 1)
+            state.stopped = True
+            session.add(LiveOrder(id=claim, user_id=1, slot=1, side="buy", state="unknown",
+                                  schedule_slot=int(self.now.timestamp()), quantity=D(".00002"),
+                                  limit_price=D("100000000"), reserve=D("2002"), net_target_percent=D(".35"),
+                                  fee_rate=D(".001"), created_at=self.now))
+        with self.client() as client:
+            self.login(client)
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            payload = {"claim_id": claim, "exchange_id": "verified-id",
+                       "confirmation": "I VERIFIED THIS EXACT ORDER IN QUIDAX"}
+            self.assertEqual(client.post(ROOT + "/recover", json=payload).status_code, 403)
+            with patch("app.quidax_orders.QuidaxOrders.terminal_fills", return_value=None):
+                self.assertEqual(client.post(ROOT + "/recover", json=payload, headers=headers).status_code, 409)
+            with Session(self.engine) as session:
+                self.assertIsNone(session.get(LiveOrder, claim).exchange_id)
+            fills = [Fill("actual-fill", D(".00002"), D("2000"), D("2.01"))]
+            with patch("app.quidax_orders.QuidaxOrders.terminal_fills", return_value=fills) as read, patch(
+                "app.quidax_orders.QuidaxOrders.submit"
+            ) as submit:
+                self.assertEqual(client.post(ROOT + "/recover", json=payload, headers=headers).status_code, 200)
+                self.assertEqual(client.post(ROOT + "/recover", json=payload, headers=headers).status_code, 409)
+                self.assertEqual(read.call_args.kwargs["recovery_at"], self.now)
+                submit.assert_not_called()
+            self.assertEqual(client.get(ROOT).json()["mode"], "stopped")
+            with Session(self.engine) as session:
+                self.assertEqual(session.get(LiveOrder, claim).state, "settled")
+                self.assertEqual(session.get(LivePosition, (1, 1)).cost.quantize(D(".01")), D("2002.01"))
+
+    def test_authenticated_schedule_delivers_book_to_live_engine_once(self):
+        self.configure(False)
+        self.settings.cron_secret = type(self.settings.cron_secret)("test-schedule")
+        with self.client() as client, patch("app.exchange.QuidaxMarketData.order_book", return_value=book(self.now)), patch(
+            "app.live_execution.LiveTrader.cycle", return_value="submitted"
+        ) as cycle:
+            headers = {"Authorization": "Bearer test-schedule", "ce-vssschedulename": "paper-trading",
+                       "ce-vssscheduledat": self.now.isoformat()}
+            self.assertEqual(client.post("/api/paper/tick", headers=headers).json()["live"], "submitted")
+            self.assertEqual(client.post("/api/paper/tick", headers=headers).json()["status"], "duplicate_or_old")
+            cycle.assert_called_once_with(int(self.now.timestamp()), book(self.now))
 
     def test_scheduler_claim_fills_exit_and_ambiguous_submission(self):
         self.configure(True)

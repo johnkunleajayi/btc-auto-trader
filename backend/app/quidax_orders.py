@@ -2,8 +2,10 @@
 import json
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, DecimalException
 from http.client import HTTPException
+from urllib.error import HTTPError
 from urllib.request import Request, build_opener
 
 from .exchange import BASE_URL
@@ -15,7 +17,9 @@ TERMINAL = {"done", "cancel", "expired", "partially_filled_before_cancelled", "r
 
 
 class UncertainOrder(Exception):
-    pass
+    def __init__(self, message="Quidax order status is uncertain", *, category="unverified"):
+        super().__init__(message)
+        self.category = category
 
 
 def identifier(value):
@@ -55,6 +59,12 @@ class QuidaxOrders:
             if payload["status"] != "success" or not isinstance(payload["data"], expected_type):
                 raise ValueError
             return payload["data"]
+        except HTTPError as error:
+            status = error.code
+            error.close()
+            category = {401: "unauthorized", 403: "forbidden", 429: "rate_limited",
+                        444: "rate_limited", 404: "not_found"}.get(status, "unavailable")
+            raise UncertainOrder(category=category) from None
         except (OSError, HTTPException, KeyError, TypeError, ValueError):
             raise UncertainOrder("Quidax order response unavailable or unverified") from None
 
@@ -71,7 +81,7 @@ class QuidaxOrders:
         }).encode()
         return identifier(self.request(key, ORDERS, payload).get("id"))
 
-    def terminal_fills(self, key, order):
+    def terminal_fills(self, key, order, *, recovery_at=None):
         expected_id = identifier(order.exchange_id)
         data = self.request(key, f"{ORDERS}/{expected_id}")
         try:
@@ -79,6 +89,14 @@ class QuidaxOrders:
                     or data["side"] != order.side or amount(data["origin_volume"], "BTC") != order.quantity
                     or amount(data["price"], "NGN") != order.limit_price):
                 raise ValueError
+            if recovery_at is not None:
+                created = datetime.fromisoformat(data["created_at"].replace("Z", "+00:00"))
+                claimed = order.created_at
+                if claimed.tzinfo is None:
+                    claimed = claimed.replace(tzinfo=UTC)
+                latest = min(recovery_at, claimed + timedelta(seconds=60))
+                if created.tzinfo is None or not claimed - timedelta(seconds=5) <= created <= latest:
+                    raise ValueError
             status = data["status"]
             if status in ACTIVE:
                 return None
@@ -103,9 +121,13 @@ class QuidaxOrders:
                         or gross != quantity * price):
                     raise ValueError
                 # Require explicit, verified NGN fee per fill. Never infer an actual fee.
-                fills.append(Fill(identifier(row["id"]), quantity, gross, amount(row["fee"], "NGN")))
+                try:
+                    fee = amount(row["fee"], "NGN")
+                except (KeyError, TypeError, ValueError, DecimalException):
+                    raise UncertainOrder("Verified NGN fill fee is unavailable", category="fee_unverified") from None
+                fills.append(Fill(identifier(row["id"]), quantity, gross, fee))
             if len({fill.id for fill in fills}) != len(fills) or sum(fill.quantity for fill in fills) != executed:
                 raise ValueError
             return fills
-        except (KeyError, TypeError, ValueError, DecimalException):
+        except (AttributeError, KeyError, TypeError, ValueError, DecimalException):
             raise UncertainOrder("Terminal fill or fee evidence is incomplete") from None

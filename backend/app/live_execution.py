@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import POSITION_LIMIT, SCHEDULE_SECONDS
 from .exchange import MarketDataError
-from .exchange_accounts import credential_cipher, field, slot_budget, unseal
+from .exchange_accounts import credential_cipher, field, fields, slot_budget, unseal
 from .live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
 from .live_rules import MIN_CAPITAL, fetch_trading_rules
 from .models import ExchangeAccount, OWNER_EMAIL, OWNER_ID, TradingSettings, User
@@ -22,6 +22,13 @@ from .quidax_orders import QuidaxOrders, UncertainOrder
 from .quidax_wallet import WalletError, fetch_balances
 
 PENDING = ("claimed", "submitted", "unknown")
+ORDER_READ_ERRORS = {
+    "unauthorized": "Quidax rejected the saved credential for order reads (401).",
+    "forbidden": "Quidax denied order reads (403). Check the key scope and IP policy.",
+    "rate_limited": "Quidax rate-limited the order check. Try again later.",
+    "not_found": "Quidax did not find the order for this account.",
+    "fee_unverified": "Quidax did not provide a verifiable NGN fee for every fill.",
+}
 LEDGER_STEP = Decimal("0.000000000000000001")
 
 
@@ -93,6 +100,26 @@ class LiveTrader:
         if key and fee is not None and compare_digest(sha256(key.encode()).hexdigest(), fingerprint):
             return fee / 100
         return None
+
+    def activation_blockers(self, session, user_id, account):
+        blockers = []
+        key = self.credential(account)
+        if not account or account.status != "verified" or not key:
+            blockers.append("Verify the Quidax connection and check that the saved key can be decrypted.")
+        if account is None or (account.live_capital_ngn or 0) < MIN_CAPITAL:
+            blockers.append("Save at least ₦20,000 in authorized live capital.")
+        fingerprint = self.settings.quidax_live_verified_key_sha256.get_secret_value()
+        if not fingerprint:
+            blockers.append("BTC/NGN order permission for this key still needs operator verification.")
+        elif key and not compare_digest(sha256(key.encode()).hexdigest(), fingerprint):
+            blockers.append("The saved Quidax key does not match the verified live key.")
+        if self.settings.quidax_live_fee_percent is None:
+            blockers.append("Set the verified maximum NGN spot fee before activating.")
+        if session.get(TradingSettings, user_id) is None:
+            blockers.append("The owner's trading strategy settings are unavailable.")
+        if session.scalar(pending_orders(user_id).limit(1)):
+            blockers.append("Resolve the outstanding live order before activating.")
+        return blockers
 
     def fresh(self, book):
         return bool(book and book.fresh(self.clock(), self.settings.max_quote_age_seconds)
@@ -200,10 +227,13 @@ class LiveTrader:
             fills = self.orders.terminal_fills(key, order)
             if fills is None:
                 return "open_at_exchange"
-            self.settle(session, order, fills)
-        except UncertainOrder:
+            if self.settle(session, order, fills):
+                state.stopped = True
+                return "reconciled_over_reserve"
+        except UncertainOrder as error:
             state.stopped = True
-            return "reconciliation_blocked"
+            order.state = "unknown"
+            return "fee_unverified" if error.category == "fee_unverified" else "reconciliation_blocked"
         return "reconciled"
 
     def settle(self, session, order, fills):
@@ -213,8 +243,8 @@ class LiveTrader:
         position = session.get(LivePosition, (order.user_id, order.slot))
         if quantity:
             if order.side == "buy":
-                if position is not None or gross + fee > order.reserve:
-                    raise UncertainOrder("Buy costs or position conflict")
+                if position is not None:
+                    raise UncertainOrder("Buy position conflict")
                 session.add(LivePosition(user_id=order.user_id, slot=order.slot,
                                          quantity=quantity, cost=gross + fee,
                                          net_target_percent=order.net_target_percent))
@@ -234,6 +264,9 @@ class LiveTrader:
             session.add(LiveExecution(order_id=order.id, exchange_trade_id=fill.id,
                                       quantity=fill.quantity, gross=fill.gross, fee=fill.fee))
         order.state, order.settled_at = "settled", self.clock()
+        # An already executed fill remains part of the ledger even if it violated
+        # the proposed reserve. Pause the engine after accounting for it.
+        return order.side == "buy" and gross + fee > order.reserve
 
 
 def live_router(auth, trader):
@@ -249,16 +282,16 @@ def live_router(auth, trader):
                     session.add(state)
                 if enable:
                     account = session.get(ExchangeAccount, user_id)
-                    if (not account or account.status != "verified" or (account.live_capital_ngn or 0) < MIN_CAPITAL
-                            or trader.verified_fee(trader.credential(account)) is None):
-                        raise HTTPException(409, "Verified live-account restrictions and capital are required")
-                    order = session.scalar(pending_orders(user_id).limit(1))
-                    if order:
-                        raise HTTPException(409, "Outstanding live order must be reconciled first")
+                    blockers = trader.activation_blockers(session, user_id, account)
+                    key = trader.credential(account)
+                    if blockers or trader.verified_fee(key) is None:
+                        raise HTTPException(409, " ".join(blockers) or "The saved key and fee ceiling are not verified.")
                     try:
-                        trader.orders.verify_order_read(trader.credential(account))
-                    except UncertainOrder:
-                        raise HTTPException(409, "Quidax account order access could not be verified") from None
+                        trader.orders.verify_order_read(key)
+                    except UncertainOrder as error:
+                        raise HTTPException(409, ORDER_READ_ERRORS.get(
+                            error.category, "Quidax order read failed or returned an unsupported response."
+                        )) from None
                 state.enabled = enable
                 state.stopped = not enable
                 state.samples = []
@@ -276,11 +309,25 @@ def live_router(auth, trader):
                                             .order_by(LivePosition.slot)).all()
                 recent = session.scalars(select(LiveOrder).where(LiveOrder.user_id == user_id)
                                          .order_by(LiveOrder.created_at.desc()).limit(20)).all()
+                account = session.get(ExchangeAccount, user_id)
+                capital = account.live_capital_ngn if account and account.live_capital_ngn is not None else Decimal(0)
+                blockers = trader.activation_blockers(session, user_id, account)
                 return {
+                    "mode": ("disabled" if state is None else "stopped") if not state or not state.enabled or state.stopped
+                            else ("stopped" if trader.verified_fee(trader.credential(account)) is None else "active"),
+                    "activation_blockers": blockers,
+                    "authorized_capital_ngn": str(capital),
+                    "slot_budget_ngn": str(slot_budget(capital)),
                     "enabled": bool(state and state.enabled), "stopped": not state or state.stopped or not state.enabled,
                     "positions": [{"slot": row.slot, "quantity": str(row.quantity), "cost": str(row.cost)}
                                   for row in positions],
-                    "orders": [{"slot": row.slot, "side": row.side, "state": row.state,
+                    "orders": [{"id": row.id, "exchange_id": row.exchange_id, "slot": row.slot,
+                                "side": row.side, "state": row.state, "quantity": str(row.quantity),
+                                "limit_price": str(row.limit_price),
+                                "warning": ("Exchange order ID missing. Confirm the exact order in Quidax."
+                                            if row.state in PENDING and not row.exchange_id else
+                                            "Exchange settlement or fee evidence remains unverified."
+                                            if row.state == "unknown" else None),
                                 "realized_profit": str(row.realized_profit) if row.realized_profit is not None else None}
                                for row in recent],
                 }
@@ -292,6 +339,45 @@ def live_router(auth, trader):
         user_id = await run_in_threadpool(auth.require, request, csrf=True)
         await field(request, "confirmation", "ENABLE REAL MONEY TRADING")
         return await run_in_threadpool(change, user_id, True)
+
+    def recover(user_id, claim_id, exchange_id):
+        try:
+            with Session(trader.engine) as session, session.begin(), localcontext() as context:
+                context.prec = 64
+                locked_user(session, user_id)
+                state = session.get(LiveAccount, user_id)
+                order = session.get(LiveOrder, claim_id)
+                if (not state or state.enabled and not state.stopped or not order
+                        or order.user_id != user_id or order.state not in PENDING or order.exchange_id):
+                    raise HTTPException(409, "Stop live trading and select an unresolved submission without an exchange ID.")
+                if session.scalar(select(LiveOrder.id).where(LiveOrder.exchange_id == exchange_id)):
+                    raise HTTPException(409, "This Quidax order is already linked to a live claim.")
+                key = trader.credential(session.get(ExchangeAccount, user_id))
+                if not key:
+                    raise HTTPException(409, "The original Quidax credential is unavailable.")
+                order.exchange_id = exchange_id
+                try:
+                    fills = trader.orders.terminal_fills(key, order, recovery_at=trader.clock())
+                    if fills is None:
+                        raise HTTPException(409, "The Quidax order is still open. Wait for a terminal status.")
+                    trader.settle(session, order, fills)
+                except UncertainOrder as error:
+                    raise HTTPException(409, ORDER_READ_ERRORS.get(
+                        error.category, "The Quidax order does not match the claim or settlement is unverified."
+                    )) from None
+                state.enabled, state.stopped = False, True
+                return {"reconciled": True}
+        except SQLAlchemyError:
+            raise HTTPException(503, "Live reconciliation unavailable") from None
+
+    @router.post("/recover")
+    async def recover_order(request: Request):
+        user_id = await run_in_threadpool(auth.require, request, csrf=True)
+        _, claim, exchange_id = await fields(
+            request, confirmation="I VERIFIED THIS EXACT ORDER IN QUIDAX",
+            claim_id=r"[0-9a-f-]{36}", exchange_id=r"[a-zA-Z0-9_-]{1,128}",
+        )
+        return await run_in_threadpool(recover, user_id, claim, exchange_id)
 
     @router.post("/stop")
     def stop(request: Request):

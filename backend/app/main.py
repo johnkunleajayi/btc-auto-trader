@@ -156,14 +156,14 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
         except SQLAlchemyError:
             raise HTTPException(503, "Paper database unavailable") from None
         live_result = None
-        if result not in {"duplicate_or_old", "expired"} and settings.quidax_live_verified_key_sha256.get_secret_value():
+        if result not in {"duplicate_or_old", "expired"}:
             try:
                 live_result = live_trader.cycle(slot, book)
             except SQLAlchemyError:
                 live_result = "database_unavailable"
         if result == "market_unavailable":
             raise HTTPException(503, "Fresh Quidax depth unavailable")
-        return {"status": result, "live": live_result} if live_result is not None else {"status": result}
+        return {"status": result, "live": live_result} if live_result not in {None, "disabled"} else {"status": result}
 
     @app.get("/api/status")
     def status(request: Request):
