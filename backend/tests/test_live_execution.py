@@ -1,7 +1,6 @@
 from base64 import b64encode
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from hashlib import sha256
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -13,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.exchange import OrderBook
 from app.exchange_accounts import credential_cipher, seal
 from app.live_execution import LiveTrader, plan_order
-from app.live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition, LivePreflight
+from app.live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
 from app.live_rules import TradingRules
 from app.models import ExchangeAccount, TradingSettings, User
 from app.quidax_orders import Fill, QuidaxOrders, UncertainOrder
@@ -45,9 +44,6 @@ class TradingTests(TestCase):
             session.get(User, 1).google_sub = "owner-sub"
             encrypted = seal(credential_cipher(key), 1, KEY)
             session.add(ExchangeAccount(user_id=1, credential=encrypted, status="verified", live_capital_ngn=D(20000)))
-            session.add(LivePreflight(user_id=1, credential_digest=sha256(encrypted).hexdigest(),
-                                     permission_attested_at=self.now, fee_percent=D("0.1"), fee_verified_at=self.now,
-                                     buy_evidence_id="buy-evidence", sell_evidence_id="sell-evidence"))
             session.add(TradingSettings(user_id=1))
             if enabled:
                 session.add(LiveAccount(user_id=1, enabled=True, stopped=False))
@@ -64,74 +60,61 @@ class TradingTests(TestCase):
             headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
             self.assertEqual(client.post(ROOT + "/activate", json={"confirmation": "yes"}, headers=headers).status_code, 422)
             confirmation = {"confirmation": "ENABLE REAL MONEY TRADING"}
-            with patch("app.live_execution.LiveTrader.verified_fee", return_value=None):
-                self.assertEqual(client.post(ROOT + "/activate", json=confirmation, headers=headers).status_code, 409)
-            with patch("app.quidax_orders.QuidaxOrders.verify_order_read", side_effect=UncertainOrder):
-                self.assertEqual(client.post(ROOT + "/activate", json=confirmation, headers=headers).status_code, 409)
-            with patch("app.quidax_orders.QuidaxOrders.verify_order_read"):
+            self.assertEqual(client.get(ROOT).json()["activation_blockers"], [])
+            with patch("app.quidax_orders.QuidaxOrders.request") as request:
                 response = client.post(ROOT + "/activate", json=confirmation, headers=headers)
+                request.assert_not_called()
             self.assertEqual(response.json(), {"enabled": True, "stopped": False})
             self.assertEqual(client.post(ROOT + "/stop").status_code, 403)
             self.assertTrue(client.post(ROOT + "/stop", headers=headers).json()["stopped"])
 
-    def test_activation_reports_distinct_blockers_and_read_permission_error(self):
-        self.configure(False)
+    def test_authorization_rejection_stops_and_exposes_actionable_error(self):
+        self.configure(True)
+        orders = Mock()
+        orders.submit.side_effect = UncertainOrder(category="forbidden")
+        trader = LiveTrader(self.engine, self.settings, lambda: self.now, orders=orders)
+        self.assertEqual(trader.estimated_fee_rate(), D(".001"))
+        self.settings.quidax_live_fee_percent = D(".2")
+        self.assertEqual(trader.estimated_fee_rate(), D(".002"))
+        with patch("app.live_execution.fetch_trading_rules", return_value=RULES), patch(
+            "app.live_execution.fetch_balances", return_value=BALANCES
+        ):
+            for midpoint, outcome in ((100000000, "no_signal"), (99300000, "no_signal"),
+                                      (99600000, "order_rejected"), (99700000, "disabled")):
+                self.assertEqual(trader.cycle(int(self.now.timestamp()), book(self.now, midpoint)), outcome)
+                self.now += timedelta(minutes=15)
+        orders.submit.assert_called_once()
         with self.client() as client:
             self.login(client)
-            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
-            self.assertEqual(client.get(ROOT).json()["mode"], "disabled")
-            self.assertEqual(client.get(ROOT).json()["authorized_capital_ngn"], "20000.00")
-            self.assertEqual(client.get(ROOT).json()["slot_budget_ngn"], "4000.00")
-            with Session(self.engine) as session, session.begin():
-                session.get(LivePreflight, 1).permission_attested_at = None
-            self.assertIn("Attest", " ".join(client.get(ROOT).json()["activation_blockers"]))
-            with Session(self.engine) as session, session.begin():
-                session.get(LivePreflight, 1).permission_attested_at = self.now
-            with patch("app.quidax_orders.QuidaxOrders.verify_order_read",
-                       side_effect=UncertainOrder(category="forbidden")):
-                response = client.post(ROOT + "/activate", headers=headers,
-                                       json={"confirmation": "ENABLE REAL MONEY TRADING"})
-            self.assertEqual(response.status_code, 409)
-            self.assertIn("403", response.json()["detail"])
+            status = client.get(ROOT).json()
+            self.assertEqual(status["mode"], "stopped")
+            self.assertEqual(status["last_order_error"], "order_forbidden")
+            self.assertEqual(status["authorized_capital_ngn"], "20000.00")
+            self.assertEqual(status["slot_budget_ngn"], "4000.00")
+            self.assertEqual(status["orders"][0]["state"], "abandoned")
 
-    def test_preflight_is_owner_only_read_only_and_bound_to_credential(self):
-        self.configure(False)
+    def test_missing_actual_fee_stops_without_recording_profit(self):
+        self.configure(True)
+        claim = str(uuid4())
         with Session(self.engine) as session, session.begin():
-            session.delete(session.get(LivePreflight, 1))
-        permission = ROOT + "/preflight/permission"
-        fees = ROOT + "/preflight/fees"
-        attestation = {"confirmation": "I CONFIRMED BTC/NGN ORDER PERMISSION"}
-        evidence = {"confirmation": "I CONFIRMED THE MAXIMUM NGN SPOT FEE",
-                    "fee_percent": "0.1", "buy_order_id": "old-buy", "sell_order_id": "old-sell"}
+            session.add(LiveOrder(id=claim, user_id=1, slot=1, side="sell", state="submitted",
+                                  exchange_id="exchange-1", schedule_slot=int(self.now.timestamp()),
+                                  quantity=D(".00002"), limit_price=D("100000000"), reserve=D(0),
+                                  net_target_percent=D(".35"), fee_rate=D(".001"), created_at=self.now))
+        orders = Mock()
+        orders.terminal_fills.side_effect = UncertainOrder(category="fee_unverified")
+        trader = LiveTrader(self.engine, self.settings, lambda: self.now, orders=orders)
+        self.assertEqual(trader.cycle(int(self.now.timestamp()), None), "fee_unverified")
+        orders.submit.assert_not_called()
+        with Session(self.engine) as session:
+            order = session.get(LiveOrder, claim)
+            self.assertEqual(order.state, "unknown")
+            self.assertIsNone(order.realized_profit)
+            self.assertTrue(session.get(LiveAccount, 1).stopped)
+            self.assertIsNone(session.scalar(select(LiveExecution)))
         with self.client() as client:
-            self.assertEqual(client.post(permission, json=attestation).status_code, 401)
             self.login(client)
-            self.assertEqual(client.put(fees, json=evidence).status_code, 403)
-            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
-            self.assertEqual(client.post(permission, json=attestation, headers=headers).status_code, 200)
-            status = client.get(ROOT).json()
-            self.assertTrue(status["permission_attested"])
-            self.assertIsNone(status["verified_max_fee_percent"])
-            self.assertEqual(status["mode"], "disabled")
-            with patch("app.live_execution.fetch_trading_rules", return_value=RULES), patch(
-                "app.quidax_orders.QuidaxOrders.historic_fills",
-                return_value=[Fill("fill-id", D(".00002"), D("2000"), D("2"))]
-            ) as history, patch("app.quidax_orders.QuidaxOrders.submit") as submit:
-                self.assertEqual(client.put(fees, json={**evidence, "fee_percent": "0.01"}, headers=headers).status_code, 422)
-                self.assertEqual(client.put(fees, json=evidence, headers=headers).status_code, 200)
-                self.assertEqual([call.args[2] for call in history.call_args_list[-2:]], ["buy", "sell"])
-                submit.assert_not_called()
-            status = client.get(ROOT).json()
-            self.assertEqual(status["verified_max_fee_percent"], "0.1")
-            self.assertEqual(status["activation_blockers"], [])
-            self.assertEqual(status["mode"], "disabled")
-            with Session(self.engine) as session, session.begin():
-                account = session.get(ExchangeAccount, 1)
-                key = self.settings.quidax_credential_key.get_secret_value()
-                account.credential = seal(credential_cipher(key), 1, KEY)
-            status = client.get(ROOT).json()
-            self.assertFalse(status["permission_attested"])
-            self.assertIsNone(status["verified_max_fee_percent"])
+            self.assertEqual(client.get(ROOT).json()["last_order_error"], "fee_unverified")
 
     def test_recovery_requires_csrf_and_verified_terminal_response(self):
         self.configure(True)
@@ -290,8 +273,3 @@ class AdapterTests(TestCase):
                 adapter.terminal_fills(KEY, order)
             fill["fee"] = amount("NGN", "2")
             self.assertEqual(adapter.terminal_fills(KEY, order), [Fill("fill-1", D(".00002"), D(2000), D(2))])
-            response["order_type"] = "limit"
-            self.assertEqual(adapter.historic_fills(KEY, "exchange-1", "buy"),
-                             [Fill("fill-1", D(".00002"), D(2000), D(2))])
-            with self.assertRaises(UncertainOrder):
-                adapter.historic_fills(KEY, "exchange-1", "sell")

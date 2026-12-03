@@ -7,16 +7,22 @@ type LiveStatus = {
   authorized_capital_ngn: string
   slot_budget_ngn: string
   activation_blockers: string[]
-  permission_attested: boolean
-  verified_max_fee_percent: string | null
+  estimated_fee_percent?: string
+  last_order_error?: string | null
   positions: { slot: number; quantity: string; cost: string }[]
   orders: { id: string; exchange_id: string | null; slot: number; side: string; state: string;
     quantity: string; limit_price: string; warning: string | null; realized_profit: string | null }[]
 }
 
+const orderErrors: Record<string, string> = {
+  order_unauthorized: 'Quidax rejected the API credential (401). Verify or replace the saved key before reactivating.',
+  order_forbidden: 'Quidax denied the order (403). Check BTC/NGN order permission and the key IP policy before reactivating.',
+  submission_uncertain: 'Submission outcome is uncertain. Check Quidax for the exact order before reconciling.',
+  fee_unverified: 'Quidax did not provide a verifiable NGN fee for each fill. Trading is stopped pending reconciliation.',
+  reconciliation_blocked: 'Quidax settlement could not be verified. Check the exchange order and fills.',
+  reconciled_over_reserve: 'Actual buy cost exceeded its estimated reserve. Review the fees and capital before reactivating.',
+}
 const root = '/api/exchange/live'
-const permissionPhrase = 'I CONFIRMED BTC/NGN ORDER PERMISSION'
-const feePhrase = 'I CONFIRMED THE MAXIMUM NGN SPOT FEE'
 const confirm = 'ENABLE REAL MONEY TRADING'
 const money = new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN' })
 
@@ -25,11 +31,6 @@ export default function LiveTrading({ csrf }: { csrf: string }) {
   const [confirmation, setConfirmation] = useState('')
   const [orderId, setOrderId] = useState('')
   const [recovery, setRecovery] = useState('')
-  const [permission, setPermission] = useState(false)
-  const [confirmedFee, setConfirmedFee] = useState(false)
-  const [fee, setFee] = useState('')
-  const [buyOrder, setBuyOrder] = useState('')
-  const [sellOrder, setSellOrder] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
 
@@ -47,12 +48,12 @@ export default function LiveTrading({ csrf }: { csrf: string }) {
     return () => controller.abort()
   }, [])
 
-  async function change(action: 'activate' | 'stop' | 'recover' | 'preflight/permission' | 'preflight/fees', body?: object) {
+  async function change(action: 'activate' | 'stop' | 'recover', body?: object) {
     setBusy(true)
     setMessage('')
     try {
       const response = await fetch(root + '/' + action, {
-        method: action === 'preflight/fees' ? 'PUT' : 'POST',
+        method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
         body: body ? JSON.stringify(body) : undefined,
       })
@@ -65,9 +66,7 @@ export default function LiveTrading({ csrf }: { csrf: string }) {
         setStatus(current => current && { ...current, ...result, mode: action === 'activate' ? 'active' : 'stopped' })
       }
       setMessage(action === 'activate' ? 'Live trading enabled.' : action === 'stop'
-        ? 'Live trading stopped.' : action === 'recover' ? 'Order reconciled. Live trading remains stopped.'
-          : action === 'preflight/permission' ? 'Owner attestation saved. Quidax write access remains independently attested.'
-            : 'NGN fee ceiling and fill evidence saved. Live settings were not activated.')
+        ? 'Live trading stopped.' : 'Order reconciled. Live trading remains stopped.')
       try { await refresh() } catch { setMessage('Action saved. Refresh failed. Check live status again.') }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Live control unavailable.')
@@ -102,45 +101,8 @@ export default function LiveTrading({ csrf }: { csrf: string }) {
         {status.mode !== 'active' && blockers.length > 0 && (
           <ul>{blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul>
         )}
-        {status.mode && status.mode !== 'active' && typeof status.permission_attested === 'boolean' && (
-          <section aria-labelledby="activation-preflight-title">
-            <h4 id="activation-preflight-title">Live Activation Preflight</h4>
-            <p>Order-write permission · {status.permission_attested ? 'Owner attested' : 'Attestation required'}</p>
-            {!status.permission_attested && <form className="exchange-form" onSubmit={event => {
-              event.preventDefault()
-              if (permission) void change('preflight/permission', { confirmation: permissionPhrase })
-            }}>
-              <label><input type="checkbox" checked={permission} disabled={busy}
-                onChange={event => setPermission(event.target.checked)} />
-                I confirmed outside this app that the saved key can place BTC/NGN orders.</label>
-              <button className="button" disabled={busy || !permission}>Save Permission Attestation</button>
-            </form>}
-            <p>Verified maximum NGN spot fee · {status.verified_max_fee_percent == null ? 'Evidence required'
-              : status.verified_max_fee_percent + '%'}</p>
-            <form className="exchange-form" onSubmit={event => {
-              event.preventDefault()
-              if (confirmedFee) void change('preflight/fees', {
-                confirmation: feePhrase, fee_percent: fee.trim(),
-                buy_order_id: buyOrder.trim(), sell_order_id: sellOrder.trim(),
-              })
-            }}>
-              <p>Use two existing filled terminal BTC/NGN limit orders to check the fees Quidax actually returned.</p>
-              <label htmlFor="live-fee-percent">Confirmed maximum fee (%)</label>
-              <input id="live-fee-percent" value={fee} onChange={event => setFee(event.target.value)}
-                inputMode="decimal" pattern="[0-9]{1,2}([.][0-9]{1,6})?" required disabled={busy} />
-              <label htmlFor="live-buy-evidence">Filled buy order ID</label>
-              <input id="live-buy-evidence" value={buyOrder} onChange={event => setBuyOrder(event.target.value)}
-                maxLength={128} required autoComplete="off" disabled={busy} />
-              <label htmlFor="live-sell-evidence">Filled sell order ID</label>
-              <input id="live-sell-evidence" value={sellOrder} onChange={event => setSellOrder(event.target.value)}
-                maxLength={128} required autoComplete="off" disabled={busy} />
-              <label><input type="checkbox" checked={confirmedFee} disabled={busy}
-                onChange={event => setConfirmedFee(event.target.checked)} />
-                I confirmed this fee ceiling and NGN fee currency with Quidax.</label>
-              <button className="button" disabled={busy || !confirmedFee}>Verify and Save Fee Ceiling</button>
-            </form>
-          </section>
-        )}
+        {status.estimated_fee_percent != null && <p>Estimated spot fee {status.estimated_fee_percent}% per side. Settlement uses actual Quidax fees.</p>}
+        {status.last_order_error && <p role="alert">{orderErrors[status.last_order_error] ?? 'Live order requires review.'}</p>}
         {status.mode !== 'active' && unresolved && <form className="exchange-form" onSubmit={event => {
           event.preventDefault()
           if (recovery === recoveryPhrase) void change('recover', {

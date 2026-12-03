@@ -8,9 +8,7 @@ When a known order is still open or partially filled, its claim retains the full
 
 ## Before enabling real orders
 
-Confirm directly with Quidax that the exact connected key/account can trade BTC/NGN and has appropriate permissions, including no withdrawal authority. Verify current minimum units, volume and price precision, supported order states, exact order detail and fee payload, fee currency and maximum fee. The public market metadata has reported `is_visible: false`; public quotes and a successful authorized orders GET do not verify eligibility. The public order-done example shows fill values but does not establish a per-fill fee object. Confirm this contract with read-only evidence or a provider-supported sandbox before production activation. The app never assumes an actual fee from the public rate.
-
-Use Live Activation Preflight as the owner while stopped. Quidax does not document a non-trading check for order-write permission, so record explicit owner attestation only after independent confirmation. Confirm the maximum NGN fee with Quidax and enter existing filled BTC/NGN buy and sell limit order IDs. The preflight reads their actual NGN fees and leaves live trading stopped. Changing credentials invalidates the attestation and fee evidence. Existing environment attestation values do not satisfy preflight.
+Activation requires the verified wallet connection, authorized capital, configured strategy, resolved outstanding orders, and explicit owner confirmation. Pre-trade estimates use the configured NGN spot fee rate when set, otherwise the published Quidax taker rate. The app does not verify order-write permission at activation. Explicit 401/403 submission rejections stop the engine and are shown in the dashboard. Ambiguous submissions remain blocked, and any terminal fill missing actual NGN fee evidence stops reconciliation without posting unverified profit. The migration 0006 table remains in place without gating execution.
 
 - [Submit spot order](https://docs.quidax.io/reference/create-a-sell-or-buy-order)
 - [Read order details](https://docs.quidax.io/reference/get-an-order-details)

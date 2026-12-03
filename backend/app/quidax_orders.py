@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, DecimalException
 from http.client import HTTPException
-from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener
 
@@ -47,7 +46,7 @@ class Fill:
 
 
 class QuidaxOrders:
-    def request(self, key, url, data=None, *, collection=False):
+    def request(self, key, url, data=None):
         request = Request(url, data=data, headers={
             "Authorization": "Bearer " + key, "Accept": "application/json",
             "Content-Type": "application/json", "User-Agent": "BTC-Auto-Trader/0.2",
@@ -56,8 +55,7 @@ class QuidaxOrders:
         try:
             with build_opener(NoRedirect()).open(request, timeout=4) as response:
                 payload = json.loads(response.read(262144), parse_float=Decimal)
-            expected_type = list if collection else dict
-            if payload["status"] != "success" or not isinstance(payload["data"], expected_type):
+            if payload["status"] != "success" or not isinstance(payload["data"], dict):
                 raise ValueError
             return payload["data"]
         except HTTPError as error:
@@ -68,9 +66,6 @@ class QuidaxOrders:
             raise UncertainOrder(category=category) from None
         except (OSError, HTTPException, KeyError, TypeError, ValueError):
             raise UncertainOrder("Quidax order response unavailable or unverified") from None
-
-    def verify_order_read(self, key):
-        self.request(key, ORDERS + "?market=btcngn", collection=True)
 
     def submit(self, key, order):
         if order.side not in {"buy", "sell"} or order.quantity <= 0 or order.limit_price <= 0:
@@ -86,22 +81,6 @@ class QuidaxOrders:
         expected_id = identifier(order.exchange_id)
         data = self.request(key, f"{ORDERS}/{expected_id}")
         return self.parse_terminal_fills(data, order, recovery_at=recovery_at)
-
-    def historic_fills(self, key, order_id, side):
-        order_id = identifier(order_id)
-        data = self.request(key, f"{ORDERS}/{order_id}")
-        try:
-            if data["order_type"] != "limit":
-                raise ValueError
-            order = SimpleNamespace(exchange_id=order_id, side=side,
-                                    quantity=amount(data["origin_volume"], "BTC"),
-                                    limit_price=amount(data["price"], "NGN"))
-            fills = self.parse_terminal_fills(data, order)
-            if not fills:
-                raise ValueError
-            return fills
-        except (KeyError, TypeError, ValueError, DecimalException):
-            raise UncertainOrder("A filled terminal BTC/NGN limit order is required") from None
 
     def parse_terminal_fills(self, data, order, *, recovery_at=None):
         expected_id = identifier(order.exchange_id)
