@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
+import { BitcoinCoin } from './BitcoinCoin'
+import { LandingPage } from './LandingPage'
 
 type PositionTargets = {
   id: number
@@ -161,20 +163,6 @@ function PositionTargetEditor({ position, csrf, onSaved }: {
           onClick={() => void save(true)}>Reset to Original Target</button>
       </form>
       {message && <p role={message.error ? 'alert' : 'status'} className={'mt-2 ' + (message.error ? 'negative' : 'positive')}>{message.text}</p>}
-    </div>
-  )
-}
-
-function BitcoinCoin() {
-  return (
-    <div className="coin-stage" aria-hidden="true">
-      <div className="bitcoin-coin">
-        <span className="coin-edge coin-edge-rear" />
-        <span className="coin-edge" />
-        <span className="coin-edge coin-edge-front" />
-        <span className="coin-face coin-front" />
-        <span className="coin-face coin-back" />
-      </div>
     </div>
   )
 }
@@ -395,22 +383,7 @@ function App() {
 
   if (!status || signedOut) {
     const denied = new URLSearchParams(window.location.search).has('signin')
-    return (
-      <main className="mx-auto max-w-md px-5 py-20">
-        <section className="panel p-8">
-          <h1><img src="/brand/logo.svg" width="245" height="48" alt="BTC Auto Trader" /></h1>
-          <p className="mt-3 text-sm text-(--muted)">
-            {denied ? 'Sign-in was denied. Use the authorized Google account.' :
-              error ? 'Dashboard unavailable.' : signedOut ? 'Sign in to the paper-trading dashboard.' : 'Checking sign-in…'}
-          </p>
-          {(signedOut || error) && (
-            <a className="button primary mt-6" href="/api/auth/google">
-              Sign in with Google
-            </a>
-          )}
-        </section>
-      </main>
-    )
+    return <LandingPage checking={!signedOut && !error} error={error} denied={denied} />
   }
 
   const blocked = saving || error || status.engine === 'database_unavailable'
