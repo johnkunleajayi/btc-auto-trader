@@ -143,17 +143,18 @@ function PositionTargetEditor({ position, csrf, onSaved }: {
 
   return (
     <div className="mt-2 text-sm">
-      <p className="text-(--muted)">Original target {money(position.original_target_ngn)}</p>
-      <p className="mt-1 font-medium">Effective target {money(position.effective_target_ngn)}
-        {position.custom_target_ngn !== null ? ' (custom)' : ' (original)'}</p>
-      <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); void save(false) }}>
+      <dl className="position-values">
+        <div><dt>Original target</dt><dd>{money(position.original_target_ngn)}</dd></div>
+        <div><dt>Effective target</dt><dd>{money(position.effective_target_ngn)}</dd></div>
+      </dl>
+      <form className="target-form" onSubmit={event => { event.preventDefault(); void save(false) }}>
         <label className="grid gap-1">
           Custom sell target (NGN)
           <input className="field"
             inputMode="decimal" value={draft} onChange={event => setDraft(event.target.value)}
-            placeholder="88000000" maxLength={15} disabled={pending} required />
+            maxLength={15} disabled={pending} required />
         </label>
-        <button className="button"
+        <button className="button primary"
           type="submit" disabled={pending}>Save Target</button>
         <button className="button"
           type="button" disabled={pending || position.custom_target_ngn === null}
@@ -161,6 +162,85 @@ function PositionTargetEditor({ position, csrf, onSaved }: {
       </form>
       {message && <p role={message.error ? 'alert' : 'status'} className={'mt-2 ' + (message.error ? 'negative' : 'positive')}>{message.text}</p>}
     </div>
+  )
+}
+
+function BitcoinCoin() {
+  return (
+    <div className="coin-stage" aria-hidden="true">
+      <div className="bitcoin-coin">
+        <span className="coin-edge coin-edge-rear" />
+        <span className="coin-edge" />
+        <span className="coin-edge coin-edge-front" />
+        <span className="coin-face coin-front" />
+        <span className="coin-face coin-back" />
+      </div>
+    </div>
+  )
+}
+
+const sections = [['overview', 'Overview'], ['capital', 'Trading Capital'], ['positions', 'Positions'], ['strategy', 'Strategy'], ['trades', 'Trade History']]
+
+function DashboardNavigation() {
+  const [active, setActive] = useState(() => window.location.hash.slice(1) || 'overview')
+  useEffect(() => {
+    const sync = () => setActive(window.location.hash.slice(1) || 'overview')
+    window.addEventListener('hashchange', sync)
+    return () => window.removeEventListener('hashchange', sync)
+  }, [])
+
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-brand">
+        <img src="/brand/logo-dark.svg" width="188" height="37" alt="BTC Auto Trader" />
+        <BitcoinCoin />
+      </div>
+      <nav aria-label="Dashboard sections">
+        {sections.map(([id, label]) => (
+          <a key={id} href={'#' + id} aria-current={active === id ? 'location' : undefined}>{label}</a>
+        ))}
+      </nav>
+    </aside>
+  )
+}
+
+function PositionCard({ slot, position, available, csrf, onSaved }: {
+  slot: number
+  position?: Position
+  available: boolean
+  csrf: string
+  onSaved: (targets: PositionTargets) => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const panelId = 'position-details-' + slot
+  return (
+    <li className="position">
+      <div className="position-heading">
+        <h3>Position {slot}</h3>
+        <span className={'pill ' + (position?.state === 'open' ? 'open' : '')}>
+          {position?.state ?? (available ? 'Available' : 'Unavailable')}
+        </span>
+      </div>
+      {position && <>
+        <p className="position-quantity">{position.quantity_btc} BTC</p>
+        <dl className="position-values">
+          <div><dt>Entry price</dt><dd>{money(position.entry_ngn)}</dd></div>
+          <div><dt>Effective automatic sell target</dt><dd>{money(position.effective_target_ngn)}</dd></div>
+        </dl>
+        <span className="target-kind">{position.custom_target_ngn === null ? 'Original target' : 'Custom target'}</span>
+        {position.state === 'open' && <>
+          <button className="button manage-position" type="button" aria-expanded={expanded} aria-controls={panelId}
+            onClick={() => setExpanded(value => !value)}>
+            <span>{expanded ? 'Hide Position Details' : 'Manage Position'}</span>
+            <span className="position-chevron" aria-hidden="true" />
+          </button>
+          <div className="position-details" id={panelId} hidden={!expanded}>
+            <dl className="position-values"><div><dt>Committed capital</dt><dd>{money(position.cost_ngn)}</dd></div></dl>
+            <PositionTargetEditor position={position} csrf={csrf} onSaved={onSaved} />
+          </div>
+        </>}
+      </>}
+    </li>
   )
 }
 
@@ -334,14 +414,10 @@ function App() {
   }
 
   const blocked = saving || error || status.engine === 'database_unavailable'
-  const sections = [['overview', 'Overview'], ['capital', 'Trading Capital'], ['positions', 'Positions'], ['strategy', 'Strategy'], ['trades', 'Trade History']]
 
   return (
     <div className="shell">
-      <aside className="sidebar">
-        <img src="/brand/logo-dark.svg" width="176" height="35" alt="BTC Auto Trader" />
-        <nav aria-label="Dashboard sections">{sections.map(([id, label]) => <a key={id} href={'#' + id}>{label}</a>)}</nav>
-      </aside>
+      <DashboardNavigation />
       <div className="workspace">
         <header className="bar flex flex-wrap items-center gap-3 px-5 py-4">
           <span className="font-semibold">{status.exchange} · {status.market}</span>
@@ -409,29 +485,15 @@ function App() {
               <ul className="positions-grid">
                 {Array.from({ length: 5 }, (_, index) => {
                   const position = positions?.find(item => item.slot === index + 1)
-                  return (
-                    <li className="position" key={index}>
-                      <div className="flex flex-wrap items-center justify-between gap-1">
-                        <h3 className="font-semibold">Position {index + 1}</h3>
-                        <span className={'pill ' + (position?.state === 'open' ? 'open' : '')}>{position?.state ?? (positions ? 'Available' : '—')}</span>
-                      </div>
-                      {position && <>
-                        <p className="mt-2 font-semibold tabular-nums">{position.quantity_btc} BTC</p>
-                        <dl className="mt-2 grid gap-1 text-sm">
-                          <div><dt className="text-(--muted)">Entry price</dt><dd>{money(position.entry_ngn)}</dd></div>
-                          <div><dt className="text-(--muted)">Committed</dt><dd>{money(position.cost_ngn)}</dd></div>
-                        </dl>
-                        {position.state === 'open' && <PositionTargetEditor key={position.id} position={position}
-                          csrf={status.csrf_token} onSaved={targets => setStatus(current => current && {
-                            ...current, open_positions: current.open_positions?.map(item => item.id === targets.id ? { ...item, ...targets } : item),
-                          })} />}
-                      </>}
-                    </li>
-                  )
+                  return <PositionCard key={position ? 'position-' + position.id : 'slot-' + index}
+                    slot={index + 1} position={position} available={!!positions} csrf={status.csrf_token}
+                    onSaved={targets => setStatus(current => current && {
+                      ...current, open_positions: current.open_positions?.map(item => item.id === targets.id ? { ...item, ...targets } : item),
+                    })} />
                 })}
               </ul>
             </section>
-            <div className="settings-stack space-y-4 max-[1120px]:space-y-0">
+            <div className="settings-stack space-y-4 max-[1160px]:space-y-0">
               <CapitalAllocation status={status} onSaved={data => setStatus(current => current && { ...current, ...data })} />
               <section className="panel p-4" id="strategy">
                 <h2 className="font-semibold">Dip and recovery</h2>
