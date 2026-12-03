@@ -1,0 +1,186 @@
+from base64 import b64encode
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from hashlib import sha256
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.exchange import OrderBook
+from app.exchange_accounts import credential_cipher, seal
+from app.live_execution import LiveTrader, plan_order
+from app.live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
+from app.live_rules import TradingRules
+from app.models import ExchangeAccount, TradingSettings, User
+from app.quidax_orders import Fill, QuidaxOrders, UncertainOrder
+import test_owner
+
+D = Decimal
+RULES = TradingRules(8, 2, 0, D("1250"), False)
+KEY = "fictional-key"
+BALANCES = {"ngn_available": "20000", "btc_available": "1"}
+ROOT = "/api/exchange/live"
+
+
+def book(now, midpoint=100000000):
+    return OrderBook(int(now.timestamp() * 1000),
+                     ((D(midpoint - 100), D(1)),), ((D(midpoint + 100), D(1)),))
+
+
+class TradingTests(TestCase):
+    setUp = test_owner.OwnerTests.setUp
+    client = test_owner.OwnerTests.client
+    login = test_owner.OwnerTests.login
+
+    def configure(self, enabled):
+        self.now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+        key = b64encode(b"a" * 32).decode()
+        secret = type(self.settings.quidax_credential_key)
+        self.settings.quidax_credential_key = secret(key)
+        self.settings.quidax_live_verified_key_sha256 = secret(sha256(KEY.encode()).hexdigest())
+        self.settings.quidax_live_fee_percent = D("0.1")
+        with Session(self.engine) as session, session.begin():
+            session.get(User, 1).google_sub = "owner-sub"
+            session.add(ExchangeAccount(user_id=1, credential=seal(credential_cipher(key), 1, KEY),
+                                        status="verified", live_capital_ngn=D(20000)))
+            session.add(TradingSettings(user_id=1))
+            if enabled:
+                session.add(LiveAccount(user_id=1, enabled=True, stopped=False))
+
+    def test_activation_and_stop_require_owner_csrf_and_confirmation(self):
+        self.configure(False)
+        with self.client() as client:
+            self.assertEqual(client.get(ROOT).status_code, 401)
+            self.login(client, email="trader@example.test")
+            self.assertEqual(client.post(ROOT + "/activate").status_code, 401)
+            self.login(client)
+            self.assertTrue(client.get(ROOT).json()["stopped"])
+            self.assertEqual(client.post(ROOT + "/activate").status_code, 403)
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            self.assertEqual(client.post(ROOT + "/activate", json={"confirmation": "yes"}, headers=headers).status_code, 422)
+            confirmation = {"confirmation": "ENABLE REAL MONEY TRADING"}
+            with patch("app.live_execution.LiveTrader.verified_fee", return_value=None):
+                self.assertEqual(client.post(ROOT + "/activate", json=confirmation, headers=headers).status_code, 409)
+            with patch("app.quidax_orders.QuidaxOrders.verify_order_read", side_effect=UncertainOrder):
+                self.assertEqual(client.post(ROOT + "/activate", json=confirmation, headers=headers).status_code, 409)
+            with patch("app.quidax_orders.QuidaxOrders.verify_order_read"):
+                response = client.post(ROOT + "/activate", json=confirmation, headers=headers)
+            self.assertEqual(response.json(), {"enabled": True, "stopped": False})
+            self.assertEqual(client.post(ROOT + "/stop").status_code, 403)
+            self.assertTrue(client.post(ROOT + "/stop", headers=headers).json()["stopped"])
+
+    def test_scheduler_claim_fills_exit_and_ambiguous_submission(self):
+        self.configure(True)
+        orders = Mock()
+        orders.submit.return_value = "exchange-1"
+        trader = LiveTrader(self.engine, self.settings, lambda: self.now, orders=orders)
+
+        def tick(midpoint):
+            return trader.cycle(int(self.now.timestamp()), book(self.now, midpoint))
+
+        def next_tick(midpoint):
+            self.now += timedelta(minutes=15)
+            return tick(midpoint)
+
+        with patch("app.live_execution.fetch_trading_rules", return_value=RULES), patch(
+            "app.live_execution.fetch_balances", return_value=BALANCES
+        ):
+            self.assertEqual(tick(100000000), "no_signal")
+            self.assertEqual(next_tick(99300000), "no_signal")
+            self.assertEqual(next_tick(99600000), "submitted")
+            with Session(self.engine) as session:
+                buy = session.scalar(select(LiveOrder))
+                self.assertLessEqual(buy.reserve, D(4000))
+                self.assertIsNone(session.get(LivePosition, (1, 1)))
+                bought = buy.quantity
+                gross = bought * buy.limit_price
+            orders.terminal_fills.return_value = None
+            self.assertEqual(tick(99600000), "open_at_exchange")
+            orders.submit.assert_called_once()
+            # A terminal partially-filled buy opens only the verified amount.
+            quantity = (bought / 2).quantize(D("0.00000001"))
+            gross = (gross * quantity / bought).quantize(D("0.00000001"))
+            orders.terminal_fills.return_value = [Fill("buy-fill", quantity, gross, D("1.00"))]
+            trader = LiveTrader(self.engine, self.settings, lambda: self.now, orders=orders)
+            self.assertEqual(next_tick(100000000), "reconciled")
+            with Session(self.engine) as session, session.begin():
+                self.assertEqual(session.get(LivePosition, (1, 1)).quantity, quantity)
+                session.get(LiveAccount, 1).stopped = True
+            self.assertEqual(next_tick(102000000), "disabled")
+            with Session(self.engine) as session, session.begin():
+                session.get(LiveAccount, 1).stopped = False
+            orders.submit.side_effect = UncertainOrder()
+            self.assertEqual(next_tick(102000000), "submission_uncertain")
+            self.assertEqual(next_tick(102000000), "reconciliation_blocked")
+            self.assertEqual(orders.submit.call_count, 2)
+            with Session(self.engine) as session:
+                self.assertTrue(session.get(LiveAccount, 1).stopped)
+                self.assertEqual(len(session.scalars(select(LiveExecution)).all()), 1)
+
+    def test_terminal_sell_records_actual_fees_and_realized_trade(self):
+        self.configure(True)
+        quantity = D("0.00002")
+        with Session(self.engine) as session, session.begin():
+            session.add(LivePosition(user_id=1, slot=4, quantity=quantity, cost=D("2000"),
+                                     net_target_percent=D("0.35")))
+        orders = Mock()
+        orders.submit.return_value = "sell-exchange"
+        trader = LiveTrader(self.engine, self.settings, lambda: self.now, orders=orders)
+        with patch("app.live_execution.fetch_trading_rules", return_value=RULES), patch(
+            "app.live_execution.fetch_balances", return_value=BALANCES
+        ):
+            old_book = book(self.now - timedelta(minutes=1), 102000000)
+            self.assertEqual(trader.cycle(int(self.now.timestamp()), old_book), "unsuitable_quote")
+            orders.submit.assert_not_called()
+            self.now += timedelta(minutes=15)
+            self.assertEqual(trader.cycle(int(self.now.timestamp()), book(self.now, 102000000)), "submitted")
+            orders.terminal_fills.return_value = [Fill("sell-fill", quantity, D("2040"), D("2.04"))]
+            self.now += timedelta(minutes=15)
+            self.assertEqual(trader.cycle(int(self.now.timestamp()), None), "reconciled")
+        with Session(self.engine) as session:
+            self.assertIsNone(session.get(LivePosition, (1, 4)))
+            order = session.scalar(select(LiveOrder))
+            # SQLite round-trips Numeric values through binary floats.
+            self.assertEqual(order.realized_profit.quantize(D("0.01")), D("37.96"))
+            self.assertEqual(session.get(LiveExecution, (order.id, "sell-fill")).fee.quantize(D("0.01")), D("2.04"))
+
+    def test_capital_limit_and_net_profitable_sell_plan(self):
+        strategy = SimpleNamespace(net_target_percent=D("0.35"))
+        position = SimpleNamespace(slot=1, cost=D("19000"), quantity=D("0.00019"),
+                                   net_target_percent=D("0.35"))
+        current = book(datetime.now(UTC))
+        self.assertIsNone(plan_order([position], RULES, current, BALANCES, D(20000), D("0.001"), strategy, True))
+        self.assertIsNone(plan_order([], RULES, current, {**BALANCES, "ngn_available": "1000"},
+                                     D(20000), D("0.001"), strategy, True))
+        self.assertEqual(plan_order([position], RULES, book(current.time, 102000000), BALANCES,
+                                    D(20000), D("0.001"), strategy, False)[1], "sell")
+
+
+class AdapterTests(TestCase):
+    def test_submission_fields_and_terminal_fee_validation(self):
+        adapter = QuidaxOrders()
+        order = SimpleNamespace(side="buy", quantity=D(".00002"), limit_price=D("100000000"),
+                                exchange_id="exchange-1")
+        with patch.object(adapter, "request", return_value={"id": "exchange-1"}) as request:
+            self.assertEqual(adapter.submit(KEY, order), "exchange-1")
+            import json
+            self.assertEqual(json.loads(request.call_args.args[2]), {
+                "market": "btcngn", "side": "buy", "ord_type": "limit", "price": "100000000", "volume": "0.00002",
+            })
+
+        def amount(unit, value):
+            return {"unit": unit, "amount": value}
+
+        fill = {"id": "fill-1", "market": {"id": "btcngn"}, "volume": amount("BTC", ".00002"),
+                "price": amount("NGN", "100000000"), "total": amount("NGN", "2000")}
+        response = {"id": "exchange-1", "market": {"id": "btcngn"}, "side": "buy",
+                    "origin_volume": amount("BTC", ".00002"), "price": amount("NGN", "100000000"),
+                    "executed_volume": amount("BTC", ".00002"), "status": "done", "trades_count": 1, "trades": [fill]}
+        with patch.object(adapter, "request", return_value=response):
+            with self.assertRaises(UncertainOrder):
+                adapter.terminal_fills(KEY, order)
+            fill["fee"] = amount("NGN", "2")
+            self.assertEqual(adapter.terminal_fills(KEY, order), [Fill("fill-1", D(".00002"), D(2000), D(2))])

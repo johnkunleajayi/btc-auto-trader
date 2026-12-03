@@ -1,3 +1,4 @@
+import LiveTrading from "./LiveTrading"
 import LiveReadiness from "./LiveReadiness"
 import { useEffect, useState, type FormEvent } from 'react'
 
@@ -84,10 +85,10 @@ export default function ExchangeConnection({ csrf }: { csrf: string }) {
     <section id="exchange" className="panel exchange-panel" aria-labelledby="exchange-title">
       <div className="exchange-heading">
         <div><h2 id="exchange-title">Exchange Connection</h2><strong>Quidax</strong></div>
-        <span>Live Trading Disabled</span>
+        <span>Quidax Spot</span>
       </div>
       <p>Your funds remain in your Quidax account. BTC Auto Trader is designed to trade only within the capital you authorize.</p>
-      <p>Wallet access is read-only in BTC Auto Trader. Withdrawal permissions remain unverified.</p>
+      <p>Wallet balances are read-only. Live order controls are shown separately below.</p>
       {data ? <>
         <p><strong>Connection status</strong> {data.status.replaceAll('_', ' ')}</p>
         {(!data.connected || editing) && (
@@ -125,6 +126,7 @@ export default function ExchangeConnection({ csrf }: { csrf: string }) {
       </> : !message && <p role="status">Checking exchange status…</p>}
       {busy && <p role="status">Checking exchange settings…</p>}
       {message && <p role={error ? 'alert' : 'status'}>{message}</p>}
+      <LiveTrading csrf={csrf} />
       <LiveReadiness csrf={csrf} />
     </section>
   )

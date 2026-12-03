@@ -15,6 +15,7 @@ from .config import PILOT_CAPITAL, POSITION_LIMIT, SCHEDULE_NAME, SCHEDULE_SECON
 from .db import database_engine
 from .exchange import BTC_NGN, QuidaxMarketData
 from .exchange_accounts import exchange_router
+from .live_execution import LiveTrader, live_router
 from .live_readiness import readiness_router
 from .monitor import PaperMonitor
 from .paper import PaperLedger, PositionNotOpen, minimum_allocation
@@ -60,6 +61,8 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
     auth = OwnerAuth(settings, engine)
     app.include_router(auth.router())
     app.include_router(exchange_router(auth, engine, settings, monitor.exchange, clock))
+    live_trader = LiveTrader(engine, settings, clock)
+    app.include_router(live_router(auth, live_trader))
     app.include_router(readiness_router(auth, engine, settings, monitor.exchange, clock))
 
     @app.middleware("http")
@@ -141,13 +144,26 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
             return {"status": "expired"}
         if ledger is None:
             raise HTTPException(503, "Paper database unavailable")
+        book = None
+
+        def scheduled_book():
+            nonlocal book
+            book = monitor.exchange.order_book(BTC_NGN)
+            return book
+
         try:
-            result = ledger.scheduled_tick(slot, lambda: monitor.exchange.order_book(BTC_NGN))
+            result = ledger.scheduled_tick(slot, scheduled_book)
         except SQLAlchemyError:
             raise HTTPException(503, "Paper database unavailable") from None
+        live_result = None
+        if result not in {"duplicate_or_old", "expired"} and settings.quidax_live_verified_key_sha256.get_secret_value():
+            try:
+                live_result = live_trader.cycle(slot, book)
+            except SQLAlchemyError:
+                live_result = "database_unavailable"
         if result == "market_unavailable":
             raise HTTPException(503, "Fresh Quidax depth unavailable")
-        return {"status": result}
+        return {"status": result, "live": live_result} if live_result is not None else {"status": result}
 
     @app.get("/api/status")
     def status(request: Request):

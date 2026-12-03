@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     session_secret: SecretStr = SecretStr("")
     cron_secret: SecretStr = SecretStr("")
     database_url: SecretStr = SecretStr("")
+    quidax_live_verified_key_sha256: SecretStr = SecretStr("")
+    quidax_live_fee_percent: Decimal | None = Field(default=None, ge=0, lt=100, decimal_places=6)
     quidax_credential_key: SecretStr = SecretStr("")
     quidax_api_key: SecretStr = SecretStr("")
     frontend_origin: str = "http://localhost:5173"

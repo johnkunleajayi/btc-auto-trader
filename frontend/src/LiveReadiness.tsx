@@ -80,7 +80,7 @@ export default function LiveReadiness({ csrf }: { csrf: string }) {
   return (
     <section aria-labelledby="live-readiness-title">
       <h3 id="live-readiness-title">Live Trading Readiness</h3>
-      <p><strong>Emergency stop: STOPPED</strong> · Live trading disabled</p>
+      <p><strong>Simulation only</strong> · Live execution status appears above.</p>
       <p>Dry-runs estimate a single BTC/NGN buy against one of the five authorized slots. No order is submitted or funds reserved.</p>
       {state?.stop_recorded_at
         ? <p>Stop recorded {new Date(state.stop_recorded_at).toLocaleString()}</p>

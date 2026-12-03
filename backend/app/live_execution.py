@@ -1,0 +1,300 @@
+"""Scheduled live execution with durable intent claims and fail-closed recovery."""
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, localcontext
+from hashlib import sha256
+from hmac import compare_digest
+from uuid import uuid4
+
+from cryptography.exceptions import InvalidTag
+from fastapi import APIRouter, HTTPException, Request
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from .config import POSITION_LIMIT, SCHEDULE_SECONDS
+from .exchange import MarketDataError
+from .exchange_accounts import credential_cipher, field, slot_budget, unseal
+from .live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
+from .live_rules import MIN_CAPITAL, fetch_trading_rules
+from .models import ExchangeAccount, OWNER_EMAIL, OWNER_ID, TradingSettings, User
+from .paper import recovery_signal
+from .quidax_orders import QuidaxOrders, UncertainOrder
+from .quidax_wallet import WalletError, fetch_balances
+
+PENDING = ("claimed", "submitted", "unknown")
+LEDGER_STEP = Decimal("0.000000000000000001")
+
+
+def pending_orders(user_id):
+    return select(LiveOrder).where(LiveOrder.user_id == user_id, LiveOrder.state.in_(PENDING))
+
+
+def locked_user(session, user_id):
+    return session.scalar(select(User).where(User.id == user_id).with_for_update())
+
+
+def reserve_fee(notional, fee_rate, quote_step):
+    return (notional * fee_rate).quantize(quote_step, rounding=ROUND_CEILING)
+
+
+def plan_order(positions, rules, book, balances, capital, fee_rate, settings, signal):
+    btc_step = Decimal(1).scaleb(-rules.base_precision)
+    quote_step = Decimal(1).scaleb(-rules.quote_precision)
+    price_step = Decimal(1).scaleb(-rules.price_precision)
+    bid, bid_quantity = book.bids[0]
+    ask, ask_quantity = book.asks[0]
+    if bid != bid.quantize(price_step) or ask != ask.quantize(price_step):
+        return None
+    available_btc = Decimal(balances["btc_available"])
+    for position in positions:
+        quantity = position.quantity.quantize(btc_step, rounding=ROUND_DOWN)
+        if quantity != position.quantity or not 0 < quantity <= min(available_btc, bid_quantity):
+            continue
+        gross = bid * quantity
+        required = position.cost * (1 + position.net_target_percent / 100)
+        if gross >= rules.minimum_order_ngn and gross - reserve_fee(gross, fee_rate, quote_step) >= required:
+            return position.slot, "sell", quantity, bid, Decimal(0), position.net_target_percent
+
+    if not signal or len(positions) >= POSITION_LIMIT or book.spread / book.midpoint + 2 * fee_rate > Decimal("0.015"):
+        return None
+    budget = min(slot_budget(capital), capital - sum(position.cost for position in positions),
+                 Decimal(balances["ngn_available"]))
+    if budget <= quote_step:
+        return None
+    quantity = min((budget - quote_step) / (ask * (1 + fee_rate)), ask_quantity).quantize(
+        btc_step, rounding=ROUND_DOWN,
+    )
+    gross = ask * quantity
+    reserve = gross + reserve_fee(gross, fee_rate, quote_step)
+    if quantity <= 0 or gross < rules.minimum_order_ngn or reserve > budget:
+        return None
+    occupied = {position.slot for position in positions}
+    slot = next(slot for slot in range(1, POSITION_LIMIT + 1) if slot not in occupied)
+    return slot, "buy", quantity, ask, reserve, settings.net_target_percent
+
+
+class LiveTrader:
+    def __init__(self, engine, settings, clock, *, orders=None):
+        self.engine, self.settings, self.clock = engine, settings, clock
+        self.orders = orders if orders is not None else QuidaxOrders()
+
+    def credential(self, account):
+        if account is None or not account.credential:
+            return None
+        try:
+            cipher = credential_cipher(self.settings.quidax_credential_key.get_secret_value())
+            return unseal(cipher, account.user_id, account.credential)
+        except (InvalidTag, HTTPException, ValueError):
+            return None
+
+    def verified_fee(self, key):
+        fingerprint = self.settings.quidax_live_verified_key_sha256.get_secret_value()
+        fee = self.settings.quidax_live_fee_percent
+        if key and fee is not None and compare_digest(sha256(key.encode()).hexdigest(), fingerprint):
+            return fee / 100
+        return None
+
+    def fresh(self, book):
+        return bool(book and book.fresh(self.clock(), self.settings.max_quote_age_seconds)
+                    and 0 < book.spread * 100 <= book.midpoint * self.settings.max_spread_percent)
+
+    def cycle(self, schedule_slot, book):
+        with localcontext() as context:
+            context.prec = 64
+            return self._cycle(schedule_slot, book)
+
+    def _cycle(self, schedule_slot, book):
+        with Session(self.engine) as session, session.begin():
+            user = locked_user(session, OWNER_ID)
+            if not user or not user.active or user.role != "owner" or user.email != OWNER_EMAIL or not user.google_sub:
+                return "disabled"
+            state = session.get(LiveAccount, OWNER_ID)
+            if state is None:
+                return "disabled"
+            order = session.scalar(pending_orders(OWNER_ID).order_by(LiveOrder.created_at).limit(1))
+            account = session.get(ExchangeAccount, OWNER_ID)
+            if order:
+                return self.reconcile(session, state, order, self.credential(account))
+            if not state.enabled or state.stopped:
+                return "disabled"
+            if schedule_slot <= state.last_slot:
+                return "duplicate"
+            if schedule_slot - state.last_slot != SCHEDULE_SECONDS:
+                state.samples = []
+            state.last_slot = schedule_slot
+            key = self.credential(account)
+            fee_rate = self.verified_fee(key)
+            if fee_rate is None or account.status != "verified" or (account.live_capital_ngn or 0) < MIN_CAPITAL:
+                state.stopped = True
+                return "account_unverified"
+            if not self.fresh(book):
+                state.samples = []
+                return "unsuitable_quote"
+            cutoff = book.timestamp_ms - self.settings.lookback_minutes * 60_000
+            samples = [sample for sample in state.samples if cutoff <= sample[0] < book.timestamp_ms]
+            current = [book.timestamp_ms, str(book.midpoint)]
+            state.samples = samples + [current]
+            strategy = session.get(TradingSettings, OWNER_ID)
+            if strategy is None:
+                return "strategy_unavailable"
+            signal = len(state.samples) >= 3 and recovery_signal(
+                [Decimal(sample[1]) for sample in state.samples],
+                strategy.pullback_percent / 100, strategy.recovery_percent / 100,
+            )
+            positions = list(session.scalars(select(LivePosition).where(
+                LivePosition.user_id == OWNER_ID,
+            ).order_by(LivePosition.slot)))
+            if not signal and not positions:
+                return "no_signal"
+            try:
+                rules = fetch_trading_rules()
+                balances = fetch_balances(key)
+            except (MarketDataError, WalletError):
+                return "exchange_unavailable"
+            if not self.fresh(book):
+                return "unsuitable_quote"
+            plan = plan_order(positions, rules, book, balances, account.live_capital_ngn, fee_rate, strategy, signal)
+            if not plan:
+                return "no_order"
+            slot, side, quantity, price, reserve, target = plan
+            claim = str(uuid4())
+            session.add(LiveOrder(id=claim, user_id=OWNER_ID, schedule_slot=schedule_slot, slot=slot,
+                                  side=side, state="claimed", quantity=quantity, limit_price=price,
+                                  reserve=reserve, net_target_percent=target, fee_rate=fee_rate, created_at=self.clock()))
+            if side == "buy":
+                state.samples = [current]
+
+        # The claim is committed before any request. Only this call can submit it.
+        # A crash before obtaining the exchange ID leaves a blocked claim.
+        with Session(self.engine) as session, session.begin():
+            user = locked_user(session, OWNER_ID)
+            state = session.get(LiveAccount, OWNER_ID)
+            order = session.get(LiveOrder, claim)
+            account = session.get(ExchangeAccount, OWNER_ID)
+            if order is None or order.state != "claimed":
+                return "claim_unavailable"
+            committed = session.scalar(select(func.coalesce(func.sum(LivePosition.cost), 0)).where(
+                LivePosition.user_id == OWNER_ID,
+            ))
+            if (not user or not user.active or user.role != "owner" or user.email != OWNER_EMAIL or not user.google_sub
+                    or not state or not state.enabled or state.stopped or not self.fresh(book)
+                    or self.credential(account) != key or self.verified_fee(key) != fee_rate
+                    or account.status != "verified" or (account.live_capital_ngn or 0) < MIN_CAPITAL
+                    or (order.side == "buy" and (order.reserve > slot_budget(account.live_capital_ngn)
+                                              or committed + order.reserve > account.live_capital_ngn))):
+                order.state = "abandoned"
+                return "abandoned"
+            try:
+                order.exchange_id = self.orders.submit(key, order)
+            except UncertainOrder:
+                order.state = "unknown"
+                state.stopped = True
+                return "submission_uncertain"
+            order.state = "submitted"
+            return "submitted"
+
+    def reconcile(self, session, state, order, key):
+        if not order.exchange_id or not key:
+            return "reconciliation_blocked"
+        try:
+            fills = self.orders.terminal_fills(key, order)
+            if fills is None:
+                return "open_at_exchange"
+            self.settle(session, order, fills)
+        except UncertainOrder:
+            state.stopped = True
+            return "reconciliation_blocked"
+        return "reconciled"
+
+    def settle(self, session, order, fills):
+        quantity = sum(fill.quantity for fill in fills)
+        gross = sum(fill.gross for fill in fills)
+        fee = sum(fill.fee for fill in fills)
+        position = session.get(LivePosition, (order.user_id, order.slot))
+        if quantity:
+            if order.side == "buy":
+                if position is not None or gross + fee > order.reserve:
+                    raise UncertainOrder("Buy costs or position conflict")
+                session.add(LivePosition(user_id=order.user_id, slot=order.slot,
+                                         quantity=quantity, cost=gross + fee,
+                                         net_target_percent=order.net_target_percent))
+            elif position is None or quantity > position.quantity or fee > gross:
+                raise UncertainOrder("Sell fills conflict with position")
+            else:
+                cost = position.cost if quantity == position.quantity else (
+                    position.cost * quantity / position.quantity
+                ).quantize(LEDGER_STEP, rounding=ROUND_CEILING)
+                order.realized_profit = gross - fee - cost
+                if quantity == position.quantity:
+                    session.delete(position)
+                else:
+                    position.quantity -= quantity
+                    position.cost -= cost
+        for fill in fills:
+            session.add(LiveExecution(order_id=order.id, exchange_trade_id=fill.id,
+                                      quantity=fill.quantity, gross=fill.gross, fee=fill.fee))
+        order.state, order.settled_at = "settled", self.clock()
+
+
+def live_router(auth, trader):
+    router = APIRouter(prefix="/api/exchange/live")
+
+    def change(user_id, enable):
+        try:
+            with Session(trader.engine) as session, session.begin():
+                locked_user(session, user_id)
+                state = session.get(LiveAccount, user_id)
+                if state is None:
+                    state = LiveAccount(user_id=user_id)
+                    session.add(state)
+                if enable:
+                    account = session.get(ExchangeAccount, user_id)
+                    if (not account or account.status != "verified" or (account.live_capital_ngn or 0) < MIN_CAPITAL
+                            or trader.verified_fee(trader.credential(account)) is None):
+                        raise HTTPException(409, "Verified live-account restrictions and capital are required")
+                    order = session.scalar(pending_orders(user_id).limit(1))
+                    if order:
+                        raise HTTPException(409, "Outstanding live order must be reconciled first")
+                    try:
+                        trader.orders.verify_order_read(trader.credential(account))
+                    except UncertainOrder:
+                        raise HTTPException(409, "Quidax account order access could not be verified") from None
+                state.enabled = enable
+                state.stopped = not enable
+                state.samples = []
+                return {"enabled": enable, "stopped": not enable}
+        except SQLAlchemyError:
+            raise HTTPException(503, "Live control unavailable") from None
+
+    @router.get("")
+    def status(request: Request):
+        user_id = auth.require(request)
+        try:
+            with Session(trader.engine) as session:
+                state = session.get(LiveAccount, user_id)
+                positions = session.scalars(select(LivePosition).where(LivePosition.user_id == user_id)
+                                            .order_by(LivePosition.slot)).all()
+                recent = session.scalars(select(LiveOrder).where(LiveOrder.user_id == user_id)
+                                         .order_by(LiveOrder.created_at.desc()).limit(20)).all()
+                return {
+                    "enabled": bool(state and state.enabled), "stopped": not state or state.stopped or not state.enabled,
+                    "positions": [{"slot": row.slot, "quantity": str(row.quantity), "cost": str(row.cost)}
+                                  for row in positions],
+                    "orders": [{"slot": row.slot, "side": row.side, "state": row.state,
+                                "realized_profit": str(row.realized_profit) if row.realized_profit is not None else None}
+                               for row in recent],
+                }
+        except SQLAlchemyError:
+            raise HTTPException(503, "Live status unavailable") from None
+
+    @router.post("/activate")
+    async def activate(request: Request):
+        user_id = await run_in_threadpool(auth.require, request, csrf=True)
+        await field(request, "confirmation", "ENABLE REAL MONEY TRADING")
+        return await run_in_threadpool(change, user_id, True)
+
+    @router.post("/stop")
+    def stop(request: Request):
+        return change(auth.require(request, csrf=True), False)
+
+    return router

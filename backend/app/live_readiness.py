@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .exchange import BTC_NGN, MarketDataError
 from .exchange_accounts import credential_cipher, field, slot_budget, unseal
+from .live_models import LiveAccount
 from .live_rules import MIN_CAPITAL, fetch_trading_rules, validate_buy
 from .models import ExchangeAccount, LiveReadinessEvent, User
 from .quidax_wallet import WalletError, fetch_balances
@@ -53,6 +54,11 @@ def readiness_router(auth, engine, settings, market, clock):
                     return display(previous, stop)
                 now = clock()
                 if action == STOP:
+                    live = session.get(LiveAccount, user_id)
+                    if live is not None:
+                        live.enabled = False
+                        live.stopped = True
+                        live.samples = []
                     if stop is None:
                         stop = LiveReadinessEvent(user_id=user_id, event_key=STOP, created_at=now, outcome="stopped")
                         session.add(stop)
