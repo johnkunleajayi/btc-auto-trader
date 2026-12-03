@@ -92,8 +92,11 @@ class ExchangeTests(TestCase):
                 self.assertIn("available Quidax NGN", response.text)
             self.now += timedelta(seconds=20)
             with patch("app.quidax_wallet.build_opener", return_value=self.wallet_opener(403)):
-                self.assertEqual(client.post(PATH + "/balances", headers=headers).status_code, 422)
-            self.assertEqual(client.get(PATH).json()["status"], "missing_permissions")
+                response = client.post(PATH + "/balances", headers=headers)
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json()["detail"], "Exchange forbidden")
+                self.assertNotIn(KEY, response.text)
+            self.assertEqual(client.get(PATH).json()["status"], "exchange_forbidden")
         with self.client() as client:
             self.login(client)
             headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
@@ -111,6 +114,8 @@ class ExchangeTests(TestCase):
 
         def open_wallet(request, timeout):
             assert request.get_method() == "GET"
+            assert request.get_header("User-agent") == "BTC-Auto-Trader/0.2"
+            assert request.get_header("Authorization").startswith("Bearer ")
             currency = request.full_url.rsplit("/", 1)[-1]
             assert currency in {"ngn", "btc"}
             if status:

@@ -140,13 +140,13 @@ def exchange_router(auth, engine, settings, market, clock, wallet_reader=fetch_b
                         account.live_capital_ngn = value
                 except WalletError as error:
                     code = str(error)
-                    if code not in {"invalid_credentials", "missing_permissions", "rate_limited",
+                    if code not in {"invalid_credentials", "exchange_forbidden", "rate_limited",
                                     "exchange_timeout", "exchange_unavailable", "invalid_response"}:
                         code = "exchange_unavailable"
                     if action != "connect":
                         account.status = code
                     failure = HTTPException(429 if code == "rate_limited" else
-                                            422 if code in {"invalid_credentials", "missing_permissions"} else 502,
+                                            422 if code in {"invalid_credentials", "exchange_forbidden"} else 502,
                                             code.replace("_", " ").capitalize())
                 except (InvalidTag, MarketDataError):
                     failure = HTTPException(503, "Could not verify exchange settings")

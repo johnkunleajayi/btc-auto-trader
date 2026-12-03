@@ -22,12 +22,13 @@ def fetch_balances(key: str) -> dict:
         request = Request(f"{BASE_URL}/users/me/wallets/{currency}", headers={
             "Authorization": "Bearer " + key, "Accept": "application/json",
             "Cache-Control": "no-store",
+            "User-Agent": "BTC-Auto-Trader/0.2",
         })
         try:
             with build_opener(NoRedirect()).open(request, timeout=4) as response:
                 payload = json.loads(response.read(65536))
         except HTTPError as error:
-            status = {401: "invalid_credentials", 403: "missing_permissions",
+            status = {401: "invalid_credentials", 403: "exchange_forbidden",
                       429: "rate_limited", 444: "rate_limited"}.get(error.code, "exchange_unavailable")
             error.close()
             raise WalletError(status) from None
