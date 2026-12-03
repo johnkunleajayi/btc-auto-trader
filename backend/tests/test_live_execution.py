@@ -68,6 +68,34 @@ class TradingTests(TestCase):
             self.assertEqual(client.post(ROOT + "/stop").status_code, 403)
             self.assertTrue(client.post(ROOT + "/stop", headers=headers).json()["stopped"])
 
+    def test_live_dashboard_reports_verified_entry_and_live_only_totals(self):
+        self.configure(True)
+        with self.client() as client:
+            self.login(client)
+            empty = client.get(ROOT).json()
+            self.assertEqual(empty["mode"], "active")
+            self.assertEqual(empty["positions"], [])
+            self.assertEqual(empty["position_limit"], 5)
+            self.assertEqual(D(empty["realized_profit_ngn"]), 0)
+            self.assertEqual(empty["slot_budget_ngn"], "4000.00")
+            with Session(self.engine) as session, session.begin():
+                session.add(LivePosition(user_id=1, slot=1, quantity=D(".00002"),
+                                         cost=D(2002), net_target_percent=D(".35")))
+                session.add(LiveOrder(id="settled-buy", user_id=1, slot=1, side="buy", state="settled",
+                                      schedule_slot=1, quantity=D(".00002"), limit_price=D(100000000),
+                                      reserve=D(2002), net_target_percent=D(".35"), fee_rate=D(".001"),
+                                      created_at=self.now, settled_at=self.now))
+                session.flush()
+                session.add(LiveExecution(order_id="settled-buy", exchange_trade_id="filled-buy",
+                                          quantity=D(".00002"), gross=D(2000), fee=D(2)))
+            result = client.get(ROOT).json()
+            self.assertEqual(D(result["btc_held"]).quantize(D(".00000001")), D(".00002000"))
+            self.assertEqual(D(result["committed_capital_ngn"]), D(2002))
+            position, = result["positions"]
+            # SQLite's extreme Numeric precision differs slightly from PostgreSQL.
+            self.assertEqual(D(position["average_entry_ngn"]).quantize(D(".01")), D("100000000.00"))
+            self.assertGreater(D(position["indicative_sell_target_ngn"]), D("100000000"))
+
     def test_authorization_rejection_stops_and_exposes_actionable_error(self):
         self.configure(True)
         orders = Mock()

@@ -1,4 +1,5 @@
 """Scheduled live execution with durable intent claims and fail-closed recovery."""
+from datetime import UTC, datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, localcontext
 from uuid import uuid4
 
@@ -277,6 +278,19 @@ class LiveTrader:
         return order.side == "buy" and gross + fee > order.reserve
 
 
+def live_position_summary(position, estimated_fee, entry_price):
+    with localcontext() as context:
+        context.prec = 64
+        entry = position.cost / position.quantity if position.quantity > 0 else None
+        target = (entry * (1 + position.net_target_percent / 100) / (1 - estimated_fee)
+                  if entry is not None else None)
+        return {
+            "slot": position.slot, "quantity": str(position.quantity), "cost": str(position.cost),
+            "average_entry_ngn": str(entry_price) if entry_price is not None else None,
+            "indicative_sell_target_ngn": str(target) if target is not None else None,
+        }
+
+
 def live_router(auth, trader):
     router = APIRouter(prefix="/api/exchange/live")
 
@@ -317,6 +331,33 @@ def live_router(auth, trader):
                 capital = account.live_capital_ngn if account and account.live_capital_ngn is not None else Decimal(0)
                 blockers = trader.activation_blockers(session, user_id, account)
                 event = session.get(LiveReadinessEvent, (user_id, LIVE_ORDER_ERROR))
+                quantity, committed = session.execute(
+                    select(func.coalesce(func.sum(LivePosition.quantity), 0),
+                           func.coalesce(func.sum(LivePosition.cost), 0)).where(LivePosition.user_id == user_id)
+                ).one()
+                realized = session.scalar(select(func.coalesce(func.sum(LiveOrder.realized_profit), 0)).where(
+                    LiveOrder.user_id == user_id, LiveOrder.state == "settled", LiveOrder.side == "sell",
+                ))
+                estimated_fee = trader.estimated_fee_rate()
+                latest_buy = (
+                    select(LiveOrder.id).where(
+                        LiveOrder.user_id == user_id, LiveOrder.side == "buy", LiveOrder.state == "settled",
+                        LiveOrder.slot == LivePosition.slot,
+                        select(LiveExecution.order_id).where(LiveExecution.order_id == LiveOrder.id).exists(),
+                    ).order_by(LiveOrder.created_at.desc(), LiveOrder.id.desc()).limit(1).correlate(LivePosition)
+                    .scalar_subquery()
+                )
+                entries = {
+                    slot: (gross, filled)
+                    for slot, gross, filled in session.execute(
+                        select(LivePosition.slot, func.sum(LiveExecution.gross), func.sum(LiveExecution.quantity))
+                        .join(LiveExecution, LiveExecution.order_id == latest_buy)
+                        .where(LivePosition.user_id == user_id).group_by(LivePosition.slot)
+                    )
+                }
+                with localcontext() as context:
+                    context.prec = 64
+                    entry_prices = {slot: gross / filled for slot, (gross, filled) in entries.items() if filled}
                 return {
                     "mode": ("disabled" if state is None else "stopped") if not state or not state.enabled or state.stopped
                             else ("stopped" if not trader.credential(account) or account.status != "verified" else "active"),
@@ -326,11 +367,18 @@ def live_router(auth, trader):
                     "authorized_capital_ngn": str(capital),
                     "slot_budget_ngn": str(slot_budget(capital)),
                     "enabled": bool(state and state.enabled), "stopped": not state or state.stopped or not state.enabled,
-                    "positions": [{"slot": row.slot, "quantity": str(row.quantity), "cost": str(row.cost)}
-                                  for row in positions],
+                    "position_limit": POSITION_LIMIT,
+                    "btc_held": str(quantity),
+                    "committed_capital_ngn": str(committed),
+                    "realized_profit_ngn": str(realized),
+                    "last_live_schedule_slot": datetime.fromtimestamp(state.last_slot, UTC).isoformat()
+                                               if state and state.last_slot else None,
+                    "positions": [live_position_summary(row, estimated_fee, entry_prices.get(row.slot)) for row in positions],
                     "orders": [{"id": row.id, "exchange_id": row.exchange_id, "slot": row.slot,
                                 "side": row.side, "state": row.state, "quantity": str(row.quantity),
                                 "limit_price": str(row.limit_price),
+                                "created_at": row.created_at.isoformat(),
+                                "settled_at": row.settled_at.isoformat() if row.settled_at else None,
                                 "warning": ("Exchange order ID missing. Confirm the exact order in Quidax."
                                             if row.state in PENDING and not row.exchange_id else
                                             "Exchange settlement or fee evidence remains unverified."

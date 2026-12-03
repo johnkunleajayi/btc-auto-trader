@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
-type LiveStatus = {
+export type LiveStatus = {
   enabled: boolean
   stopped: boolean
   mode: "disabled" | "stopped" | "active"
@@ -9,12 +9,18 @@ type LiveStatus = {
   activation_blockers: string[]
   estimated_fee_percent?: string
   last_order_error?: string | null
-  positions: { slot: number; quantity: string; cost: string }[]
+  position_limit?: number
+  btc_held?: string
+  committed_capital_ngn?: string
+  realized_profit_ngn?: string
+  last_live_schedule_slot?: string | null
+  positions: { slot: number; quantity: string; cost: string; average_entry_ngn?: string | null;
+    indicative_sell_target_ngn?: string | null }[]
   orders: { id: string; exchange_id: string | null; slot: number; side: string; state: string;
-    quantity: string; limit_price: string; warning: string | null; realized_profit: string | null }[]
+    quantity: string; limit_price: string; created_at?: string; warning: string | null; realized_profit: string | null }[]
 }
 
-const orderErrors: Record<string, string> = {
+export const orderErrors: Record<string, string> = {
   order_unauthorized: 'Quidax rejected the API credential (401). Verify or replace the saved key before reactivating.',
   order_forbidden: 'Quidax denied the order (403). Check BTC/NGN order permission and the key IP policy before reactivating.',
   submission_uncertain: 'Submission outcome is uncertain. Check Quidax for the exact order before reconciling.',
@@ -24,29 +30,15 @@ const orderErrors: Record<string, string> = {
 }
 const root = '/api/exchange/live'
 const confirm = 'ENABLE REAL MONEY TRADING'
-const money = new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN' })
 
-export default function LiveTrading({ csrf }: { csrf: string }) {
-  const [status, setStatus] = useState<LiveStatus>()
+export default function LiveTrading({ csrf, status, refresh }: {
+  csrf: string; status?: LiveStatus; refresh: () => Promise<void>
+}) {
   const [confirmation, setConfirmation] = useState('')
   const [orderId, setOrderId] = useState('')
   const [recovery, setRecovery] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
-
-  async function refresh(signal?: AbortSignal) {
-    const response = await fetch(root, { cache: 'no-store', signal })
-    if (!response.ok) throw new Error('Live status unavailable.')
-    setStatus(await response.json())
-  }
-
-  useEffect(() => {
-    const controller = new AbortController()
-    refresh(controller.signal).catch(() => {
-      if (!controller.signal.aborted) setMessage('Live status unavailable.')
-    })
-    return () => controller.abort()
-  }, [])
 
   async function change(action: 'activate' | 'stop' | 'recover', body?: object) {
     setBusy(true)
@@ -62,9 +54,6 @@ export default function LiveTrading({ csrf }: { csrf: string }) {
       setConfirmation('')
       setOrderId('')
       setRecovery('')
-      if (action === 'activate' || action === 'stop') {
-        setStatus(current => current && { ...current, ...result, mode: action === 'activate' ? 'active' : 'stopped' })
-      }
       setMessage(action === 'activate' ? 'Live trading enabled.' : action === 'stop'
         ? 'Live trading stopped.' : 'Order reconciled. Live trading remains stopped.')
       try { await refresh() } catch { setMessage('Action saved. Refresh failed. Check live status again.') }
@@ -84,17 +73,6 @@ export default function LiveTrading({ csrf }: { csrf: string }) {
       <p><strong>{status?.mode?.toUpperCase() ?? 'Status unavailable'}</strong></p>
       <p>Live positions and orders use your Quidax account and are separate from Paper Trading. Limit orders can remain open at Quidax after a stop. Check outstanding orders directly on Quidax.</p>
       {status && <>
-        <p>Authorized live capital <strong>{status.authorized_capital_ngn == null ? '—' : money.format(Number(status.authorized_capital_ngn))}</strong>
-          {' · Per slot '}{status.slot_budget_ngn == null ? '—' : money.format(Number(status.slot_budget_ngn))}</p>
-        <p>{status.positions.length} / 5 live positions</p>
-        {status.positions.map(position => <p key={position.slot}>Slot {position.slot}: {position.quantity} BTC · {money.format(Number(position.cost))} committed</p>)}
-        {status.orders.map(order => <div key={order.id}>
-          <p>Slot {order.slot} · {order.side} · {order.state} · {order.quantity} BTC
-            {' · Limit '}{money.format(Number(order.limit_price))}
-            {order.exchange_id && ' · Quidax ID ' + order.exchange_id}
-            {order.realized_profit !== null && ' · Net ' + money.format(Number(order.realized_profit))}</p>
-          {order.warning && <p role="status">{order.warning}</p>}
-        </div>)}
         <button className="button" type="button" disabled={busy} onClick={() => void change('stop')}>Emergency Stop Live Trading</button>
         <button className="button" type="button" disabled={busy}
           onClick={() => void refresh().catch(() => setMessage('Live status unavailable.'))}>Refresh Live Status</button>

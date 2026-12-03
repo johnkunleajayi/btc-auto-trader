@@ -1,4 +1,4 @@
-import LiveTrading from "./LiveTrading"
+import LiveTrading, { type LiveStatus } from "./LiveTrading"
 import LiveReadiness from "./LiveReadiness"
 import { useEffect, useState, type FormEvent } from 'react'
 
@@ -14,7 +14,9 @@ type Snapshot = {
 
 const ngn = new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN' })
 
-export default function ExchangeConnection({ csrf }: { csrf: string }) {
+export default function ExchangeConnection({ csrf, liveStatus, refreshLive }: {
+  csrf: string; liveStatus?: LiveStatus; refreshLive: () => Promise<void>
+}) {
   const [data, setData] = useState<Snapshot>()
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -58,6 +60,7 @@ export default function ExchangeConnection({ csrf }: { csrf: string }) {
       const result = await response.json()
       if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Exchange request failed')
       setData(result)
+      void refreshLive().catch(() => {})
       if (path !== '/balances') setAmount(result.live_capital_ngn ?? '')
       setEditing(false)
       setMessage(success)
@@ -114,19 +117,19 @@ export default function ExchangeConnection({ csrf }: { csrf: string }) {
           </div>
           <form className="exchange-form" onSubmit={event => {
             event.preventDefault()
-            void change('/live-capital', 'PUT', 'Future live capital limit saved.', { amount_ngn: amount })
+            void change('/live-capital', 'PUT', 'Live capital limit saved.', { amount_ngn: amount })
           }}>
             <label htmlFor="live-capital">Authorized live-trading capital (NGN)</label>
             <input id="live-capital" type="text" inputMode="decimal" pattern="[0-9]{1,12}([.][0-9]{1,2})?" required value={amount} onChange={event => setAmount(event.target.value)} disabled={busy} />
             <p>{data.position_count} positions · {Number.isFinite(preview) && amount ? ngn.format(preview) : '—'} per position</p>
-            <p>Minimum {ngn.format(20000)}. Saving sets a future spending ceiling. Funds stay in Quidax.</p>
+            <p>Minimum {ngn.format(20000)}. Saving sets the live spending ceiling. Funds stay in Quidax.</p>
             <button className="button primary" type="submit" disabled={busy}>Save Live Capital Limit</button>
           </form>
         </>}
       </> : !message && <p role="status">Checking exchange status…</p>}
       {busy && <p role="status">Checking exchange settings…</p>}
       {message && <p role={error ? 'alert' : 'status'}>{message}</p>}
-      <LiveTrading csrf={csrf} />
+      <LiveTrading csrf={csrf} status={liveStatus} refresh={refreshLive} />
       <LiveReadiness csrf={csrf} />
     </section>
   )

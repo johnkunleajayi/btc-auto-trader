@@ -1,3 +1,5 @@
+import LiveDashboard from "./LiveDashboard"
+import type { LiveStatus } from "./LiveTrading"
 import ExchangeConnection from "./ExchangeConnection"
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -170,7 +172,7 @@ function PositionTargetEditor({ position, csrf, onSaved }: {
 
 const sections = [['overview', 'Overview'], ['capital', 'Trading Capital'], ['positions', 'Positions'], ['strategy', 'Strategy'], ['trades', 'Trade History'], ['exchange', 'Exchange Connection']]
 
-function DashboardNavigation() {
+function DashboardNavigation({ live }: { live: boolean }) {
   const [active, setActive] = useState(() => window.location.hash.slice(1) || 'overview')
   useEffect(() => {
     const sync = () => setActive(window.location.hash.slice(1) || 'overview')
@@ -185,7 +187,7 @@ function DashboardNavigation() {
         <BitcoinCoin />
       </div>
       <nav aria-label="Dashboard sections">
-        {sections.map(([id, label]) => (
+        {sections.filter(([id]) => !live || id !== 'strategy').map(([id, label]) => (
           <a key={id} href={'#' + id} aria-current={active === id ? 'location' : undefined}>{label}</a>
         ))}
       </nav>
@@ -296,6 +298,42 @@ function App() {
   const [saving, setSaving] = useState(false)
   const [actionError, setActionError] = useState(false)
   const [now, setNow] = useState(Date.now)
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>()
+  const [liveChecked, setLiveChecked] = useState(false)
+  const [selectedView, setSelectedView] = useState<'paper' | 'live'>()
+  const ownerSession = status?.csrf_token
+  const defaultView = liveStatus && (liveStatus.mode === 'active'
+    || liveStatus.last_live_schedule_slot || liveStatus.orders.length > 0 || liveStatus.positions.length > 0)
+    ? 'live' : 'paper'
+  const view = selectedView ?? defaultView
+
+  async function refreshLive(signal?: AbortSignal) {
+    const response = await fetch('/api/exchange/live', { cache: 'no-store', signal })
+    if (!response.ok) throw new Error('Live status unavailable.')
+    const data: LiveStatus = await response.json()
+    if (!signal?.aborted) setLiveStatus(data)
+  }
+
+  useEffect(() => {
+    if (!ownerSession) {
+      setLiveChecked(false)
+      setLiveStatus(undefined)
+      setSelectedView(undefined)
+      return
+    }
+    const controller = new AbortController()
+    const timeout = window.setTimeout(() => controller.abort(), 12000)
+    let mounted = true
+    refreshLive(controller.signal).catch(() => {}).finally(() => {
+      if (mounted) setLiveChecked(true)
+      window.clearTimeout(timeout)
+    })
+    return () => {
+      mounted = false
+      window.clearTimeout(timeout)
+      controller.abort()
+    }
+  }, [ownerSession])
 
   useEffect(() => {
     let stopped = false
@@ -391,19 +429,29 @@ function App() {
 
   return (
     <div className="shell">
-      <DashboardNavigation />
+      <DashboardNavigation live={view === 'live'} />
       <div className="workspace">
         <header className="bar flex flex-wrap items-center gap-3 px-5 py-4">
           <span className="font-semibold">{status.exchange} · {status.market}</span>
-          <span className="pill">Paper trading</span>
+          <div className="flex flex-wrap gap-2" role="group" aria-label="Dashboard mode">
+            <button type="button" className={'button ' + (liveChecked && view === 'paper' ? 'primary' : '')}
+              aria-pressed={(liveChecked || !!selectedView) && view === 'paper'}
+              onClick={() => setSelectedView('paper')}>Paper Trading</button>
+            <button type="button" className={'button ' + (liveChecked && view === 'live' ? 'primary' : '')}
+              aria-pressed={(liveChecked || !!selectedView) && view === 'live'}
+              onClick={() => setSelectedView('live')}>Live Trading</button>
+          </div>
           <span role="status" className={'ml-auto text-sm ' + (error ? 'negative' : 'text-(--muted)')}>
-            {error ? 'API unavailable' : engineLabels[status.engine]}
+            {error ? 'API unavailable' : view === 'live' ? liveStatus?.mode.toUpperCase() : engineLabels[status.engine]}
           </span>
           <button type="button" className="button" disabled={saving} onClick={() => void update()}>Sign out</button>
         </header>
         <main id="overview" className="content">
+          {!liveChecked && !selectedView ? <p role="status">Checking live trading status…</p> : view === 'live'
+            ? <LiveDashboard status={liveStatus} refresh={() => void refreshLive().catch(() => setLiveStatus(undefined))} />
+            : <>
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <h1 className="text-3xl font-semibold tracking-tight">Trading overview</h1>
+            <h1 className="text-3xl font-semibold tracking-tight">Paper trading overview</h1>
             <div className="flex flex-wrap gap-2" aria-label="Trading controls">
               {(['buying', 'selling'] as const).map(side => (
                 <button type="button" key={side} className="button" disabled={blocked} onClick={() => void update(side)}>
@@ -497,7 +545,8 @@ function App() {
               </table>
             </div> : <p className="px-4 pb-4 text-sm text-(--muted)">{trades ? 'No completed paper trades yet.' : 'Paper trade history is unavailable.'}</p>}
           </section>
-          <ExchangeConnection csrf={status.csrf_token} />
+          </>}
+          <ExchangeConnection csrf={status.csrf_token} liveStatus={liveStatus} refreshLive={refreshLive} />
         </main>
       </div>
     </div>
