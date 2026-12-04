@@ -24,6 +24,12 @@ PRICE = Decimal("77152267")
 RESERVATION = Decimal("3999.72")
 AUDIT = "live-incident-20261204-0213"
 PAGE_LIMIT = 20
+PAGE_BYTES = 1_048_576
+ORDER_FILTERS = {"market": "btcngn", "state": ORDER_SCAN_STATES[0], "order_by": "desc"}
+PAGINATION_HEADERS = ("x-page", "x-next-page", "x-prev-page", "x-per-page",
+                      "x-total-pages", "x-total", "x-total-count", "link", "content-range")
+PAGINATION_FIELDS = ("page", "current_page", "per_page", "next_page", "prev_page",
+                     "total_pages", "total", "total_count", "has_next_page")
 
 
 class Blocked(Exception):
@@ -99,14 +105,17 @@ def load_claim(session, requested_id, *, locking=False):
     return order, False
 
 
-def read_page(key, path, query):
-    request = Request(BASE_URL + path + "?" + urlencode(query), method="GET", headers={
+def history_request(key, path, query):
+    return Request(BASE_URL + path + "?" + urlencode(query), method="GET", headers={
         "Authorization": "Bearer " + key, "Accept": "application/json",
         "User-Agent": "BTC-Auto-Trader/0.2", "Cache-Control": "no-store",
     })
+
+
+def read_page(key, path, query):
     try:
-        with build_opener(NoRedirect()).open(request, timeout=8) as response:
-            body = json.loads(response.read(1_048_576), parse_float=Decimal)
+        with build_opener(NoRedirect()).open(history_request(key, path, query), timeout=8) as response:
+            body = json.loads(response.read(PAGE_BYTES), parse_float=Decimal)
             if body["status"] != "success" or not isinstance(body["data"], list):
                 raise ValueError
             return body["data"], response.headers
@@ -118,6 +127,63 @@ def read_page(key, path, query):
         raise Blocked(f"Quidax history request failed with HTTP {status}. The claim remains unresolved.") from None
     except (OSError, KeyError, TypeError, ValueError):
         raise Blocked("Quidax history was unavailable or unreadable. The claim remains unresolved.") from None
+
+
+
+def pagination_value(value):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, str)) and re.fullmatch(r"[0-9]{1,8}", str(value)):
+        return int(value)
+    return "blank" if value == "" else "redacted"
+
+
+def describe_history_response(response, status):
+    headers = {}
+    for name in PAGINATION_HEADERS:
+        values = response.headers.get_all(name, []) if response.headers is not None else []
+        if values:
+            headers[name] = [pagination_value(value) for value in values]
+
+    raw = response.read(PAGE_BYTES + 1)
+    shape = {"format": "too_large"}
+    if len(raw) <= PAGE_BYTES:
+        try:
+            body = json.loads(raw, parse_float=Decimal)
+        except (ValueError, RecursionError):
+            shape = {"format": "empty_body" if not raw else "invalid_json"}
+        else:
+            shape = {"format": "json", "root_type": type(body).__name__}
+            if isinstance(body, dict):
+                safe_fields = ("status", "message", "data", "meta", "pagination", "links", *PAGINATION_FIELDS)
+                shape["fields"] = {name: type(body[name]).__name__ for name in safe_fields if name in body}
+                shape["other_field_count"] = len(body.keys() - set(safe_fields))
+                shape["success_status"] = body.get("status") == "success"
+                if isinstance(body.get("data"), list):
+                    shape["data_item_count"] = len(body["data"])
+                shape["pagination"] = {
+                    name: {field: pagination_value(node[field]) for field in PAGINATION_FIELDS if field in node}
+                    for name, node in (("root", body), ("meta", body.get("meta")),
+                                       ("pagination", body.get("pagination")), ("data", body.get("data")))
+                    if isinstance(node, dict)
+                }
+    return {"upstream_http_status": status, "pagination_headers": headers, "json_structure": shape}
+
+
+def diagnose_wait_history(key):
+    path = "/users/me/orders"
+    query = {**ORDER_FILTERS, "page": 1, "per_page": 100}
+    request = history_request(key, path, query)
+    try:
+        try:
+            with build_opener(NoRedirect()).open(request, timeout=8) as response:
+                evidence = describe_history_response(response, response.status)
+        except HTTPError as response:
+            with response:
+                evidence = describe_history_response(response, response.code)
+    except OSError:
+        return {"endpoint": path, "query": query, "transport_error": "upstream response unavailable"}
+    return {"endpoint": path, "query": query, **evidence}
 
 
 def history(key, path, filters):
@@ -167,7 +233,7 @@ def review_exchange(key):
     states = {}
     suspected_orders = set()
     for state in ORDER_SCAN_STATES:
-        rows = list(history(key, "/users/me/orders", {"market": "btcngn", "state": state, "order_by": "desc"}))
+        rows = list(history(key, "/users/me/orders", {**ORDER_FILTERS, "state": state}))
         states[state] = len(rows)
         for row in rows:
             if market(row) == "btcngn" and START <= timestamp(row.get("created_at")) < END:

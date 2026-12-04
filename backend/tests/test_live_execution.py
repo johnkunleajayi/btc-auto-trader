@@ -64,12 +64,20 @@ class TradingTests(TestCase):
                     "wallets_unlocked": True, "raw_balance": "private"}
         with self.client() as client, patch("app.live_execution.review_exchange", return_value=evidence) as review:
             self.assertEqual(client.post(path).status_code, 401)
+            self.assertEqual(client.post(path + "?diagnostic=1").status_code, 401)
             self.login(client, email="trader@example.test")
             self.assertEqual(client.post(path).status_code, 401)
             self.login(client)
             self.assertEqual(client.post(path).status_code, 403)
+            self.assertEqual(client.post(path + "?diagnostic=1").status_code, 403)
             review.assert_not_called()
             headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            with patch("app.live_execution.diagnose_wait_history", return_value={"upstream_http_status": 200}) as diagnostic:
+                response = client.post(path + "?diagnostic=1", headers=headers)
+                self.assertEqual(response.json(), {"claim_id": INCIDENT_CLAIM_ID, "status": "unresolved",
+                                                   "diagnostic": {"upstream_http_status": 200}})
+                diagnostic.assert_called_once_with(KEY)
+                review.assert_not_called()
             response = client.post(path, headers=headers)
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.headers["Cache-Control"], "private, no-store")

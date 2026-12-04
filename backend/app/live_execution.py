@@ -19,7 +19,7 @@ from .models import ExchangeAccount, LiveReadinessEvent, OWNER_EMAIL, OWNER_ID, 
 from .paper import entry_cost_acceptable, entry_signal
 from .quidax_orders import ORDER_SCAN_STATES, OpenOrder, QuidaxOrders, UncertainOrder
 from .quidax_wallet import WalletError, fetch_balances
-from .slot1_incident import INCIDENT_CLAIM_ID, Blocked as IncidentBlocked, load_claim, review_exchange
+from .slot1_incident import INCIDENT_CLAIM_ID, Blocked as IncidentBlocked, diagnose_wait_history, load_claim, review_exchange
 
 PENDING = ("claimed", "submitted", "unknown")
 ORDER_READ_ERRORS = {
@@ -566,6 +566,9 @@ def live_router(auth, trader):
                 key = trader.credential(account) if account and account.status == "verified" else None
             if not key:
                 raise HTTPException(409, "The saved verified Quidax connection is unavailable.")
+            if request.query_params.get("diagnostic") == "1":
+                return {"claim_id": INCIDENT_CLAIM_ID, "status": "unresolved",
+                        "diagnostic": diagnose_wait_history(key)}
             review = review_exchange(key)
         except IncidentBlocked as error:
             raise HTTPException(409, str(error)) from None
