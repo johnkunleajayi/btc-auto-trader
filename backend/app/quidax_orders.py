@@ -211,7 +211,15 @@ class QuidaxOrders:
                         raise ValueError
                     seen.add(fill_id)
                     field = "trades.market.id"
-                    if row["market"]["id"] != "btcngn":
+                    # The authenticated parent order already establishes BTC/NGN.
+                    # Treat fill-level market metadata as a cross-check when supplied.
+                    fill_market = row.get("market")
+                    if isinstance(fill_market, dict):
+                        if (fill_market.get("id") not in (None, "btcngn")
+                                or fill_market.get("base_unit") not in (None, "BTC")
+                                or fill_market.get("quote_unit") not in (None, "NGN")):
+                            raise ValueError
+                    elif fill_market not in (None, "btcngn"):
                         raise ValueError
                     field = "trades.volume"
                     quantity = amount(row["volume"], "BTC")

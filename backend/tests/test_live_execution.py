@@ -432,9 +432,11 @@ class TradingTests(TestCase):
         def detail(exchange_id, side, status, executed, price, trade_id):
             rows = []
             if status == "done":
-                rows.append({"id": trade_id, "market": {"id": "btcngn"},
+                rows.append({"id": trade_id,
                              "volume": money("BTC", executed), "price": money("NGN", price),
                              "total": money("NGN", D(price) * executed), "fee": money("NGN", "2")})
+                if side == "sell":
+                    rows[0]["market"] = {"id": "btcngn"}
             return {"id": exchange_id, "market": {"id": "btcngn"}, "side": side, "status": status,
                     "origin_volume": money("BTC", quantity), "price": money("NGN", price),
                     "executed_volume": money("BTC", executed), "trades_count": str(len(rows)), "trades": rows}
@@ -522,6 +524,29 @@ class TradingTests(TestCase):
             self.assertEqual(adapter.request(KEY, ORDERS + "/accepted"), {"id": "accepted"})
             self.assertEqual(transport.call_count, 2)
             self.assertTrue(all(action.args[2] is None for action in transport.call_args_list))
+
+    def test_fill_market_is_optional_but_cannot_contradict_verified_order(self):
+        adapter = QuidaxOrders()
+        order = SimpleNamespace(exchange_id="accepted", side="buy", quantity=D(".00002"), limit_price=D(100000000))
+        volume = {"amount": ".00002", "unit": "BTC"}
+        price = {"amount": "100000000", "unit": "NGN"}
+        fill = {"id": "fill-1", "volume": volume, "price": price,
+                "total": {"amount": "2000", "unit": "NGN"}, "fee": {"amount": "2", "unit": "NGN"}}
+        data = {"id": "accepted", "market": {"id": "btcngn"}, "side": "buy", "status": "done",
+                "origin_volume": volume, "executed_volume": volume, "price": price, "trades_count": "1"}
+        expected = [Fill("fill-1", order.quantity, D(2000), D(2))]
+        for metadata in ({}, {"market": None}, {"market": "btcngn"},
+                         {"market": {"base_unit": "BTC", "quote_unit": "NGN"}}):
+            with self.subTest(metadata=metadata):
+                self.assertEqual(adapter.parse_terminal_fills({**data, "trades": [{**fill, **metadata}]}, order),
+                                 expected)
+        for market in ("btcusdt", {"id": "ethngn"}, {"quote_unit": "USDT"}, []):
+            with self.subTest(market=market), self.assertRaises(UncertainOrder) as error:
+                adapter.parse_terminal_fills({**data, "trades": [{**fill, "market": market}]}, order)
+            self.assertEqual(error.exception.field, "trades.market.id")
+        with self.assertRaises(UncertainOrder) as error:
+            adapter.parse_terminal_fills({**data, "market": {"id": "btcusdt"}, "trades": [fill]}, order)
+        self.assertEqual(error.exception.field, "market.id")
 
     def test_normalizer_reports_safe_field_for_incomplete_or_conflicting_evidence(self):
         adapter = QuidaxOrders()
