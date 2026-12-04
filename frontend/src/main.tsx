@@ -1,5 +1,4 @@
-import LiveDashboard from "./LiveDashboard"
-import type { LiveStatus } from "./LiveTrading"
+import { liveTradingLabel, type LiveStatus } from "./LiveTrading"
 import ExchangeConnection from "./ExchangeConnection"
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -8,7 +7,7 @@ import { BitcoinCoin } from './BitcoinCoin'
 import { LandingPage } from './LandingPage'
 
 type PositionTargets = {
-  id: number
+  id: number | string
   original_target_ngn: string | null
   custom_target_ngn: string | null
   effective_target_ngn: string | null
@@ -23,13 +22,13 @@ type Position = PositionTargets & {
 }
 
 type Trade = {
-  id: number
+  id: number | string
   slot: number
   quantity_btc: string
-  entry_ngn: string
+  entry_ngn: string | null
   exit_ngn: string
-  fees_ngn: string
-  exit_spread_ngn: string
+  fees_ngn: string | null
+  exit_spread_ngn: string | null
   profit_ngn: string
   closed_at: string
 }
@@ -77,13 +76,17 @@ type Status = Partial<Allocation> & {
 const formatter = new Intl.NumberFormat('en-NG', {
   style: 'currency', currency: 'NGN', minimumFractionDigits: 2,
 })
-const dates = new Intl.DateTimeFormat('en-NG', { dateStyle: 'medium', timeStyle: 'short' })
+const dates = new Intl.DateTimeFormat('en-NG', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Lagos' })
 
 function money(value: string | null | undefined) {
   if (value == null) return '—'
-  const [whole, fraction] = value.replace(/^-/, '').split('.')
+  if (!/^-?[0-9]+(?:\.[0-9]+)?$/.test(value)) {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? formatter.format(parsed) : '—'
+  }
+  const [whole, fraction = '00'] = value.replace(/^-/, '').split('.')
   const amount = formatter.formatToParts(BigInt(whole)).map(
-    part => part.type === 'fraction' ? fraction : part.value,
+    part => part.type === 'fraction' ? fraction.padEnd(2, '0').slice(0, 2) : part.value,
   ).join('')
   return value.startsWith('-') ? '−' + amount : amount
 }
@@ -105,10 +108,11 @@ const feedLabels = {
   stale: 'Stale quote',
 }
 
-function PositionTargetEditor({ position, csrf, onSaved }: {
+function PositionTargetEditor({ position, csrf, onSaved, targetUrl }: {
   position: Position
   csrf: string
   onSaved: (targets: PositionTargets) => void
+  targetUrl?: string
 }) {
   const [draft, setDraft] = useState(position.custom_target_ngn ?? '')
   const [pending, setPending] = useState(false)
@@ -124,7 +128,7 @@ function PositionTargetEditor({ position, csrf, onSaved }: {
     setPending(true)
     setMessage(undefined)
     try {
-      const response = await fetch('/api/positions/' + position.id + '/sell-target', {
+      const response = await fetch(targetUrl ?? '/api/positions/' + position.id + '/sell-target', {
         method: reset ? 'DELETE' : 'PUT',
         headers: { 'X-CSRF-Token': csrf, ...(reset ? {} : { 'Content-Type': 'application/json' }) },
         body: reset ? undefined : JSON.stringify({ target_ngn: target }),
@@ -172,7 +176,7 @@ function PositionTargetEditor({ position, csrf, onSaved }: {
 
 const sections = [['overview', 'Overview'], ['capital', 'Trading Capital'], ['positions', 'Positions'], ['strategy', 'Strategy'], ['trades', 'Trade History'], ['exchange', 'Exchange Connection']]
 
-function DashboardNavigation({ live }: { live: boolean }) {
+function DashboardNavigation() {
   const [active, setActive] = useState(() => window.location.hash.slice(1) || 'overview')
   useEffect(() => {
     const sync = () => setActive(window.location.hash.slice(1) || 'overview')
@@ -187,7 +191,7 @@ function DashboardNavigation({ live }: { live: boolean }) {
         <BitcoinCoin />
       </div>
       <nav aria-label="Dashboard sections">
-        {sections.filter(([id]) => !live || id !== 'strategy').map(([id, label]) => (
+        {sections.map(([id, label]) => (
           <a key={id} href={'#' + id} aria-current={active === id ? 'location' : undefined}>{label}</a>
         ))}
       </nav>
@@ -195,12 +199,14 @@ function DashboardNavigation({ live }: { live: boolean }) {
   )
 }
 
-function PositionCard({ slot, position, available, csrf, onSaved }: {
+function PositionCard({ slot, position, available, csrf, onSaved, targetUrl, pending }: {
   slot: number
   position?: Position
   available: boolean
   csrf: string
   onSaved: (targets: PositionTargets) => void
+  targetUrl?: string
+  pending?: boolean
 }) {
   const [expanded, setExpanded] = useState(false)
   const panelId = 'position-details-' + slot
@@ -209,7 +215,7 @@ function PositionCard({ slot, position, available, csrf, onSaved }: {
       <div className="position-heading">
         <h3>Position {slot}</h3>
         <span className={'pill ' + (position?.state === 'open' ? 'open' : '')}>
-          {position?.state ?? (available ? 'Available' : 'Unavailable')}
+          {pending ? 'Order pending' : position?.state ?? (available ? 'Available' : 'Unavailable')}
         </span>
       </div>
       {position && <>
@@ -219,7 +225,7 @@ function PositionCard({ slot, position, available, csrf, onSaved }: {
           <div><dt>Effective automatic sell target</dt><dd>{money(position.effective_target_ngn)}</dd></div>
         </dl>
         <span className="target-kind">{position.custom_target_ngn === null ? 'Original target' : 'Custom target'}</span>
-        {position.state === 'open' && <>
+        {position.state === 'open' && !pending && <>
           <button className="button manage-position" type="button" aria-expanded={expanded} aria-controls={panelId}
             onClick={() => setExpanded(value => !value)}>
             <span>{expanded ? 'Hide Position Details' : 'Manage Position'}</span>
@@ -227,7 +233,7 @@ function PositionCard({ slot, position, available, csrf, onSaved }: {
           </button>
           <div className="position-details" id={panelId} hidden={!expanded}>
             <dl className="position-values"><div><dt>Committed capital</dt><dd>{money(position.cost_ngn)}</dd></div></dl>
-            <PositionTargetEditor position={position} csrf={csrf} onSaved={onSaved} />
+            <PositionTargetEditor position={position} csrf={csrf} onSaved={onSaved} targetUrl={targetUrl} />
           </div>
         </>}
       </>}
@@ -240,7 +246,7 @@ function profitClass(value?: string) {
   return value.startsWith('-') ? 'negative' : 'positive'
 }
 
-function CapitalAllocation({ status, onSaved }: { status: Status; onSaved: (data: Allocation) => void }) {
+function CapitalAllocation({ status, onSaved, live = false }: { status: Status; onSaved: (data: Allocation) => void; live?: boolean }) {
   const [amount, setAmount] = useState(status.authorized_capital_ngn ?? '')
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<{ text: string; error: boolean }>()
@@ -250,10 +256,10 @@ function CapitalAllocation({ status, onSaved }: { status: Status; onSaved: (data
     setBusy(true)
     setNotice(undefined)
     try {
-      const response = await fetch('/api/capital-allocation', {
+      const response = await fetch(live ? '/api/exchange/live-capital' : '/api/capital-allocation', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': status.csrf_token },
-        body: JSON.stringify({ authorized_capital_ngn: amount.trim() }),
+        body: JSON.stringify(live ? { amount_ngn: amount.trim() } : { authorized_capital_ngn: amount.trim() }),
       })
       if (response.status === 422) {
         setNotice({ text: 'Enter at least ' + money(status.minimum_allocation_ngn) + ' and less than ₦1 trillion, with up to two decimals.', error: true })
@@ -284,7 +290,7 @@ function CapitalAllocation({ status, onSaved }: { status: Status; onSaved: (data
         <div><dt className="text-(--muted)">Uncommitted limit</dt><dd className="font-semibold">{money(status.allocation_remaining_ngn)}</dd></div>
       </dl>
       {status.allocation_overcommitted && <p className="negative mt-3 text-sm">Commitments exceed the limit. New buys are blocked until sufficient capacity is freed.</p>}
-      <p className="mt-3 text-sm text-(--muted)">Buys also require sufficient paper cash.</p>
+      <p className="mt-3 text-sm text-(--muted)">{live ? 'Buys also require available Quidax cash.' : 'Buys also require sufficient paper cash.'}</p>
       {notice && <p role={notice.error ? 'alert' : 'status'} className={'mt-2 text-sm ' + (notice.error ? 'negative' : 'positive')}>{notice.text}</p>}
     </section>
   )
@@ -404,7 +410,43 @@ function App() {
     }
   }, [attempt])
 
-  const quote = status?.quote
+  const live = view === 'live'
+  const livePositions = liveStatus?.positions.map(row => ({
+    id: row.opening_order_id ?? 'unavailable-' + row.slot,
+    slot: row.slot, quantity_btc: row.quantity, cost_ngn: row.cost, state: row.opening_order_id ? 'open' : 'Open',
+    entry_ngn: row.average_entry_ngn ?? null, original_target_ngn: row.original_target_ngn ?? null,
+    custom_target_ngn: row.custom_target_ngn ?? null, effective_target_ngn: row.effective_target_ngn ?? null,
+  }))
+  const dashboard = live && status ? {
+    ...status,
+    controls: liveStatus?.controls ?? { buying: false, selling: false },
+    cash_ngn: liveStatus?.cash_ngn ?? undefined,
+    reserved_ngn: liveStatus?.committed_capital_ngn,
+    btc_balance: liveStatus?.btc_held,
+    realized_profit_ngn: liveStatus?.realized_profit_ngn,
+    strategy: liveStatus?.strategy,
+    lookback_minutes: liveStatus?.lookback_minutes ?? status.lookback_minutes,
+    fee_percent: liveStatus?.estimated_fee_percent ?? '',
+    authorized_capital_ngn: liveStatus?.authorized_capital_ngn,
+    minimum_allocation_ngn: '20000.00',
+    position_budget_ngn: liveStatus?.slot_budget_ngn,
+    allocation_remaining_ngn: liveStatus?.available_capital_ngn,
+    allocation_overcommitted: false,
+    last_successful_check: liveStatus?.last_schedule_check?.last_success_at,
+    decision: { buying: ({
+      no_signal: 'Waiting for a qualifying dip and recovery',
+      no_order: 'No eligible purchase',
+      submitted: 'Order placed',
+      buying_stopped: 'Buying paused',
+      insufficient_observations: 'Collecting recent prices',
+      execution_cost_too_high: 'Spread and fees exceed the entry limit',
+    } as Record<string, string>)[liveStatus?.last_schedule_check?.live_result ?? '']
+      ?? (liveStatus?.mode === 'active' ? 'Waiting for the next check' : liveTradingLabel(liveStatus)),
+      selling: {} },
+    open_positions: livePositions,
+    trades: liveStatus?.trades,
+  } : status
+  const quote = live ? liveStatus?.quote : status?.quote
   useEffect(() => {
     if (!quote?.as_of || quote.stale_after_seconds === undefined) return
     const expires = Date.parse(quote.as_of) + quote.stale_after_seconds * 1000
@@ -414,18 +456,18 @@ function App() {
   const stale = quote?.as_of && quote.stale_after_seconds !== undefined
     && now > Date.parse(quote.as_of) + quote.stale_after_seconds * 1000
   const feed = quote?.status === 'fresh' && stale ? 'stale' : quote?.status
-  const trades = status?.trades
-  const positions = status?.open_positions
+  const trades = dashboard?.trades
+  const positions = dashboard?.open_positions
 
   async function update(side?: 'buying' | 'selling') {
     if (!status) return
     setSaving(true)
     setActionError(false)
     try {
-      const response = await fetch(side ? '/api/controls' : '/api/auth/logout', {
+      const response = await fetch(side ? (live ? '/api/exchange/live/controls' : '/api/controls') : '/api/auth/logout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': status.csrf_token },
-        body: side ? JSON.stringify({ side, enabled: !status.controls[side] }) : undefined,
+        body: side ? JSON.stringify({ side, enabled: live ? String(!dashboard?.controls[side]) : !status.controls[side] }) : undefined,
       })
       if (response.status === 401) {
         setSignedOut(true)
@@ -435,7 +477,8 @@ function App() {
       if (!response.ok) throw new Error('Action failed')
       if (side) {
         const controls: Status['controls'] = await response.json()
-        setStatus(current => current && { ...current, controls })
+        if (live) await refreshLive()
+        else setStatus(current => current && { ...current, controls })
       } else {
         setSignedOut(true)
         setStatus(undefined)
@@ -447,7 +490,7 @@ function App() {
     }
   }
 
-  if (!status || signedOut) {
+  if (!status || !dashboard || signedOut) {
     const denied = new URLSearchParams(window.location.search).has('signin')
     return <LandingPage checking={!signedOut && !error} error={error} denied={denied} />
   }
@@ -456,7 +499,7 @@ function App() {
 
   return (
     <div className="shell">
-      <DashboardNavigation live={view === 'live'} />
+      <DashboardNavigation />
       <div className="workspace">
         <header className="bar flex flex-wrap items-center gap-3 px-5 py-4">
           <span className="font-semibold">{status.exchange} · {status.market}</span>
@@ -469,30 +512,28 @@ function App() {
               onClick={() => setSelectedView('live')}>Live Trading</button>
           </div>
           <span role="status" className={'ml-auto text-sm ' + (error ? 'negative' : 'text-(--muted)')}>
-            {error ? 'API unavailable' : view === 'live' ? liveStatus?.mode.toUpperCase() : engineLabels[status.engine]}
+            {error ? 'API unavailable' : view === 'live' ? liveTradingLabel(liveStatus) : engineLabels[status.engine]}
           </span>
           <button type="button" className="button" disabled={saving} onClick={() => void update()}>Sign out</button>
         </header>
         <main id="overview" className="content">
-          {!liveChecked && !selectedView ? <p role="status">Checking live trading status…</p> : view === 'live'
-            ? <LiveDashboard status={liveStatus} refresh={() => void refreshLive().catch(() => setLiveStatus(undefined))} />
-            : <>
+          {!liveChecked && !selectedView ? <p role="status">Checking live trading status…</p> : <div key={view}>
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <h1 className="text-3xl font-semibold tracking-tight">Paper trading overview</h1>
+            <h1 className="text-3xl font-semibold tracking-tight">{live ? 'Live' : 'Paper'} trading overview</h1>
             <div className="flex flex-wrap gap-2" aria-label="Trading controls">
               {(['buying', 'selling'] as const).map(side => (
-                <button type="button" key={side} className="button" disabled={blocked} onClick={() => void update(side)}>
-                  {status.controls[side] ? 'Stop' : 'Start'} {side === 'buying' ? 'Buying' : 'Selling'}
+                <button type="button" key={side} className="button" disabled={blocked || (live && !liveStatus?.enabled)} onClick={() => void update(side)}>
+                  {dashboard.controls[side] ? 'Stop' : 'Start'} {side === 'buying' ? 'Buying' : 'Selling'}
                 </button>
               ))}
             </div>
           </div>
           {error && <p role="alert" className="negative mb-3 text-sm">Showing the last dashboard update.</p>}
           {actionError && <p role="alert" className="negative mb-3 text-sm">Action failed. Refresh before trying again.</p>}
-          {status.decision && (
+          {dashboard.decision && (
             <p className="panel mb-3 px-4 py-3 text-sm text-(--muted)">
-              <strong className="text-(--navy)">Last buying decision</strong> {status.decision.buying.replaceAll('_', ' ')}
-              {Object.entries(status.decision.selling).map(([slot, decision]) =>
+              <strong className="text-(--navy)">Last buying decision</strong> {dashboard.decision.buying.replaceAll('_', ' ')}
+              {Object.entries(dashboard.decision.selling).map(([slot, decision]) =>
                 ' · Slot ' + slot + ' ' + decision.replaceAll('_', ' '))}
             </p>
           )}
@@ -501,26 +542,28 @@ function App() {
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div><h2 id="market" className="secondary text-sm font-semibold">BTC/NGN midpoint</h2>
                   <p className="midpoint mt-1 text-3xl font-semibold tabular-nums">{money(quote?.mid_ngn)}</p></div>
-                <button className="button" onClick={() => setAttempt(value => value + 1)}>Refresh</button>
+                <button className="button" onClick={() => live ? void refreshLive().catch(() => setActionError(true)) : setAttempt(value => value + 1)}>Refresh</button>
               </div>
               <dl className="mt-4 grid grid-cols-3 gap-2 pt-3 text-sm">
                 {[['Bid', quote?.bid_ngn], ['Ask', quote?.ask_ngn], ['Spread', quote?.spread_ngn]].map(([label, value]) =>
                   <div className="min-w-0" key={label}><dt>{label}</dt><dd className="metric-value font-semibold">{money(value)}</dd></div>)}
               </dl>
               <p className="secondary mt-3 text-sm">{error ? 'Last known quote' : feed ? feedLabels[feed] : 'Waiting for quote'}
-                {quote?.as_of && <> · <time dateTime={quote.as_of}>{dates.format(new Date(quote.as_of))}</time></>}</p>
-              {status.scheduled && <p className="secondary mt-1 text-sm">Last successful check {status.last_successful_check ? dates.format(new Date(status.last_successful_check)) : '—'}</p>}
+                </p>
+              <p className="secondary mt-1 text-sm">Last Price Update {quote?.as_of
+                ? <time dateTime={quote.as_of}>{dates.format(new Date(quote.as_of))} WAT</time> : '—'}</p>
+              {dashboard.scheduled && <p className="secondary mt-1 text-sm">Last Successful Check {dashboard.last_successful_check ? dates.format(new Date(dashboard.last_successful_check)) + ' WAT' : '—'}</p>}
             </section>
             <dl className="metrics">
               {[
-                ['Available paper cash', money(status.cash_ngn)],
-                ['Capital committed', money(status.reserved_ngn)],
-                ['BTC held', status.btc_balance ? status.btc_balance + ' BTC' : '—'],
-                ['Realized net profit', money(status.realized_profit_ngn)],
+                [live ? 'Available cash in Quidax' : 'Available paper cash', money(dashboard.cash_ngn)],
+                ['Capital committed', money(dashboard.reserved_ngn)],
+                ['BTC held', dashboard.btc_balance ? dashboard.btc_balance + ' BTC' : '—'],
+                ['Realized net profit', money(dashboard.realized_profit_ngn)],
               ].map(([label, value]) => (
                 <div key={label} className="panel min-w-0 p-4">
                   <dt className="text-sm text-(--muted)">{label}</dt>
-                  <dd className={'metric-value mt-2 text-xl font-semibold ' + (label === 'Realized net profit' ? profitClass(status.realized_profit_ngn) : '')}>{value}</dd>
+                  <dd className={'metric-value mt-2 text-xl font-semibold ' + (label === 'Realized net profit' ? profitClass(dashboard.realized_profit_ngn) : '')}>{value}</dd>
                 </div>
               ))}
             </dl>
@@ -535,25 +578,27 @@ function App() {
                 {Array.from({ length: 5 }, (_, index) => {
                   const position = positions?.find(item => item.slot === index + 1)
                   return <PositionCard key={position ? 'position-' + position.id : 'slot-' + index}
-                    slot={index + 1} position={position} available={!!positions} csrf={status.csrf_token}
-                    onSaved={targets => setStatus(current => current && {
+                    slot={index + 1} position={position} available={!!positions} csrf={dashboard.csrf_token}
+                    pending={live && liveStatus?.orders.some(order => order.slot === index + 1 && ['claimed', 'submitted', 'unknown'].includes(order.state))}
+                    targetUrl={live && position ? '/api/exchange/live/positions/' + position.slot + '/sell-target?opening_id=' + encodeURIComponent(position.id) : undefined}
+                    onSaved={targets => live ? void refreshLive().catch(() => setActionError(true)) : setStatus(current => current && {
                       ...current, open_positions: current.open_positions?.map(item => item.id === targets.id ? { ...item, ...targets } : item),
                     })} />
                 })}
               </ul>
             </section>
             <div className="settings-stack space-y-4 max-[1160px]:space-y-0">
-              <CapitalAllocation status={status} onSaved={data => setStatus(current => current && { ...current, ...data })} />
+              <CapitalAllocation status={dashboard} live={live} onSaved={data => live ? void refreshLive().catch(() => setActionError(true)) : setStatus(current => current && { ...current, ...data })} />
               <section className="panel p-4" id="strategy">
                 <h2 className="font-semibold">Dip and recovery</h2>
                 <dl className="mt-2 divide-y divide-(--line) text-sm">
                   {[
-                    ['Starting paper capital', money(status.capital_ngn)],
-                    ['Lookback', status.lookback_minutes + ' min'],
-                    ['Required pullback', percent(status.strategy?.pullback_percent)],
-                    ['Required recovery', percent(status.strategy?.recovery_percent)],
-                    ['Net target on new trades', percent(status.strategy?.net_target_percent)],
-                    ['Fee per side', percent(status.fee_percent)],
+                    live ? ['Authorized live capital', money(dashboard.authorized_capital_ngn)] : ['Starting paper capital', money(dashboard.capital_ngn)],
+                    ['Lookback', dashboard.lookback_minutes + ' min'],
+                    ['Required pullback', percent(dashboard.strategy?.pullback_percent)],
+                    ['Required recovery', percent(dashboard.strategy?.recovery_percent)],
+                    ['Net target on new trades', percent(dashboard.strategy?.net_target_percent)],
+                    [live ? 'Estimated fee per side' : 'Fee per side', percent(dashboard.fee_percent)],
                   ].map(([label, value]) => <div className="flex justify-between gap-2 py-2" key={label}><dt className="text-(--muted)">{label}</dt><dd className="font-semibold">{value}</dd></div>)}
                 </dl>
               </section>
@@ -570,9 +615,9 @@ function App() {
                   <td>{money(trade.exit_spread_ngn)}</td><td className={'font-semibold ' + profitClass(trade.profit_ngn)}>{money(trade.profit_ngn)}</td>
                 </tr>)}</tbody>
               </table>
-            </div> : <p className="px-4 pb-4 text-sm text-(--muted)">{trades ? 'No completed paper trades yet.' : 'Paper trade history is unavailable.'}</p>}
+            </div> : <p className="px-4 pb-4 text-sm text-(--muted)">{trades ? 'No completed trades yet.' : 'Trade history is unavailable.'}</p>}
           </section>
-          </>}
+          </div>}
           <ExchangeConnection csrf={status.csrf_token} liveStatus={liveStatus} refreshLive={refreshLive} />
         </main>
       </div>

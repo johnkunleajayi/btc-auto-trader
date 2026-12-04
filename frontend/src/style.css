@@ -121,7 +121,7 @@ body { min-width: 300px; min-height: 100vh; }
 }
 .exchange-form { display: grid; justify-items: start; gap: .6rem; margin-top: 1rem; }
 .exchange-form label { font-weight: 600; }
-.exchange-form input { width: min(100%, 24rem); min-height: 42px; }
+.exchange-form input:not([type="checkbox"]) { width: min(100%, 24rem); min-height: 42px; }
 .exchange-form p { margin: 0; }
 .exchange-balances {
   display: grid;

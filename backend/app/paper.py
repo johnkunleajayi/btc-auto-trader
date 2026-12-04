@@ -58,6 +58,22 @@ def entry_cost_acceptable(book, fee_rate):
     return book.spread / book.midpoint + 2 * fee_rate <= Decimal("0.015")
 
 
+def entry_decision(samples, strategy, enabled, book, fee_rate):
+    if not enabled or strategy is None:
+        return "buying_stopped"
+    if len(samples) < 3:
+        return "insufficient_observations"
+    if not entry_signal(samples, strategy):
+        return "awaiting_pullback_or_recovery"
+    if not entry_cost_acceptable(book, fee_rate):
+        return "execution_cost_too_high"
+    return "eligible"
+
+
+def minimum_net_proceeds(cost, target_percent):
+    return cost + cash(cost * target_percent / 100, ROUND_UP)
+
+
 def buy_fill(asks: tuple[Level, ...], gross_limit: Decimal) -> tuple[Decimal, Decimal] | None:
     quantity = cost = ZERO
     for price, available in asks:
@@ -197,21 +213,14 @@ class PaperLedger:
             )
             for position in active if position.state == "open"
         }
-        buying = "buying_stopped"
-        if controls and controls.buying:
-            if len(samples) < 3:
-                buying = "insufficient_observations"
-            elif not entry_signal(samples, controls):
-                buying = "awaiting_pullback_or_recovery"
-            elif not entry_cost_acceptable(book, fee_rate):
-                buying = "execution_cost_too_high"
-            else:
-                buying = self._buy(
-                    session, book, state.capital_ngn or ZERO, active, fee_rate,
-                    controls.net_target_percent, controls.authorized_capital_ngn,
-                )
-                if buying == "bought":
-                    state.samples = [current]
+        buying = entry_decision(samples, controls, bool(controls and controls.buying), book, fee_rate)
+        if buying == "eligible":
+            buying = self._buy(
+                session, book, state.capital_ngn or ZERO, active, fee_rate,
+                controls.net_target_percent, controls.authorized_capital_ngn,
+            )
+            if buying == "bought":
+                state.samples = [current]
         self._decision(session, book, buying, selling)
         return True
 
@@ -310,7 +319,7 @@ class PaperLedger:
         if committed + gross + fee > authorized:
             return "authorized_capital_exceeded"
         average = (raw_cost / quantity).quantize(PRICE_PRECISION)
-        net_required = gross + fee + cash((gross + fee) * net_target_percent / 100, ROUND_UP)
+        net_required = minimum_net_proceeds(gross + fee, net_target_percent)
         # One extra kobo covers rounding the exit fee upward.
         target = ((net_required + KOBO) / ((1 - fee_rate) * quantity)).quantize(
             PRICE_PRECISION, rounding=ROUND_UP,
@@ -331,9 +340,7 @@ class PaperLedger:
         if floor is None:
             return "missing_exit_target"
         if position.net_target_percent is not None:
-            net_required = position.reserved_ngn + cash(
-                position.reserved_ngn * position.net_target_percent / 100, ROUND_UP,
-            )
+            net_required = minimum_net_proceeds(position.reserved_ngn, position.net_target_percent)
             floor = max(floor, (net_required + KOBO) / ((1 - fee_rate) * quantity))
         if bids[0][0] < floor:
             return "below_exit_target"

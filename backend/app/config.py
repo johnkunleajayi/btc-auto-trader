@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     cron_secret: SecretStr = SecretStr("")
     database_url: SecretStr = SecretStr("")
     quidax_live_verified_key_sha256: SecretStr = SecretStr("")
+    live_order_timeout_minutes: int = Field(default=30, ge=15, le=1440)
     quidax_live_fee_percent: Decimal | None = Field(default=None, ge=0, lt=100, decimal_places=6)
     quidax_credential_key: SecretStr = SecretStr("")
     quidax_api_key: SecretStr = SecretStr("")

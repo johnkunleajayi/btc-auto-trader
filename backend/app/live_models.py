@@ -2,7 +2,7 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, JSON, Numeric, String, UniqueConstraint
+from sqlalchemy import true, BigInteger, CheckConstraint, ForeignKey, JSON, Numeric, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .models import Base
@@ -16,6 +16,8 @@ class LiveAccount(Base):
     enabled: Mapped[bool] = mapped_column(default=False)
     stopped: Mapped[bool] = mapped_column(default=True)
     last_slot: Mapped[int] = mapped_column(BigInteger, default=0)
+    buying: Mapped[bool] = mapped_column(default=True, server_default=true())
+    selling: Mapped[bool] = mapped_column(default=True, server_default=true())
     samples: Mapped[list] = mapped_column(JSON, default=list)
 
 
@@ -41,6 +43,9 @@ class LivePosition(Base):
     net_target_percent: Mapped[Decimal] = mapped_column(AMOUNT)
 
 
+    custom_sell_target_ngn: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+
+
 class LiveOrder(Base):
     __tablename__ = "live_orders"
     __table_args__ = (
@@ -58,6 +63,7 @@ class LiveOrder(Base):
     exchange_id: Mapped[str | None] = mapped_column(String(128), unique=True)
     quantity: Mapped[Decimal] = mapped_column(AMOUNT)
     limit_price: Mapped[Decimal] = mapped_column(AMOUNT)
+    observed_spread_ngn: Mapped[Decimal | None] = mapped_column(AMOUNT)
     reserve: Mapped[Decimal] = mapped_column(AMOUNT)
     net_target_percent: Mapped[Decimal] = mapped_column(AMOUNT)
     fee_rate: Mapped[Decimal] = mapped_column(AMOUNT)

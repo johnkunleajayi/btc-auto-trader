@@ -74,7 +74,7 @@ def snapshot(account):
     }
 
 
-async def fields(request, **patterns):
+async def fields(request, *, optional=(), **patterns):
     # Parse here so request validation responses never echo a supplied secret.
     try:
         if request.headers.get("content-type", "").split(";")[0] != "application/json":
@@ -85,11 +85,18 @@ async def fields(request, **patterns):
                 raise ValueError
             body.extend(chunk)
         supplied = json.loads(body)
-        values = tuple(supplied[name] for name in patterns)
-        if any(not isinstance(value, str) or not re.fullmatch(pattern, value)
-               for value, pattern in zip(values, patterns.values())):
+        if not isinstance(supplied, dict):
             raise ValueError
-        return values
+        values = []
+        for name, pattern in patterns.items():
+            if name in optional and name not in supplied:
+                values.append(None)
+                continue
+            value = supplied[name]
+            if not isinstance(value, str) or not re.fullmatch(pattern, value):
+                raise ValueError
+            values.append(value)
+        return tuple(values)
     except (KeyError, TypeError, ValueError):
         raise HTTPException(422, "Invalid exchange settings input") from None
 

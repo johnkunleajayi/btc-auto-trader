@@ -133,6 +133,9 @@ class QuidaxOrders:
                 continue
         return matches[0] if len(set(matches)) == 1 else None
 
+    def cancel(self, key, order_id):
+        self.request(key, f"{ORDERS}/{identifier(order_id)}/cancel", b"{}")
+
     def terminal_fills(self, key, order, *, recovery_at=None):
         expected_id = identifier(order.exchange_id)
         data = self.request(key, f"{ORDERS}/{expected_id}")
@@ -165,7 +168,10 @@ class QuidaxOrders:
             if executed > order.quantity or (status == "done" and executed != order.quantity):
                 raise ValueError
             rows = data.get("trades", []) if not executed else data["trades"]
-            if not isinstance(rows, list) or type(data["trades_count"]) is not int or len(rows) != data["trades_count"]:
+            count = data["trades_count"]
+            if isinstance(count, str) and re.fullmatch(r"[0-9]{1,8}", count):
+                count = int(count)
+            if not isinstance(rows, list) or type(count) is not int or len(rows) != count:
                 raise ValueError
             fills = []
             for row in rows:

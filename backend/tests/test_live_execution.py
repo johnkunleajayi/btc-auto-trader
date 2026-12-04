@@ -17,7 +17,7 @@ from app.live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
 from app.live_rules import TradingRules
 from app.models import ExchangeAccount, LiveReadinessEvent, PaperSchedule, TradingSettings, User
 from app.quidax_orders import Fill, OpenOrder, QuidaxOrders, UncertainOrder
-from app.slot1_incident import AUDIT, INCIDENT_CLAIM_ID, PRICE, QUANTITY
+from app.slot1_incident import ACTIVATION_OVERRIDE_EVENT, ADMIN_EVENT, AUDIT, INCIDENT_CLAIM_ID, PRICE, QUANTITY
 import test_owner
 
 D = Decimal
@@ -49,6 +49,101 @@ class TradingTests(TestCase):
             session.add(TradingSettings(user_id=1))
             if enabled:
                 session.add(LiveAccount(user_id=1, enabled=True, stopped=False))
+
+    def test_activation_and_stop_require_owner_csrf_and_confirmation(self):
+        self.configure(False)
+        with self.client() as client:
+            self.assertEqual(client.get(ROOT).status_code, 401)
+            self.login(client, email="trader@example.test")
+            self.assertEqual(client.post(ROOT + "/activate").status_code, 401)
+            self.login(client)
+            self.assertTrue(client.get(ROOT).json()["stopped"])
+            self.assertEqual(client.post(ROOT + "/activate").status_code, 403)
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            self.assertEqual(client.post(ROOT + "/activate", json={"confirmation": "yes"}, headers=headers).status_code, 422)
+            confirmation = {"confirmation": "ENABLE REAL MONEY TRADING"}
+            self.assertEqual(client.get(ROOT).json()["activation_blockers"], [])
+            with patch("app.quidax_orders.QuidaxOrders.request") as request:
+                response = client.post(ROOT + "/activate", json=confirmation, headers=headers)
+                request.assert_not_called()
+            self.assertEqual(response.json(), {"enabled": True, "stopped": False})
+            self.assertEqual(client.post(ROOT + "/stop").status_code, 403)
+            self.assertTrue(client.post(ROOT + "/stop", headers=headers).json()["stopped"])
+
+    def closed_slot1(self, *, audit_claim=INCIDENT_CLAIM_ID):
+        created = datetime(2026, 12, 4, 1, 13, tzinfo=UTC)
+        with Session(self.engine) as session, session.begin():
+            session.add(LiveAccount(user_id=1, enabled=False, stopped=True))
+            session.add(LiveOrder(id=INCIDENT_CLAIM_ID, user_id=1, slot=1, side="buy",
+                                  state="abandoned", schedule_slot=1, quantity=QUANTITY,
+                                  limit_price=PRICE, reserve=D("3999.72"), net_target_percent=D(".35"),
+                                  fee_rate=D(".001"), created_at=created, settled_at=created + timedelta(hours=1)))
+            session.add(LiveReadinessEvent(
+                user_id=1, event_key=ADMIN_EVENT, created_at=self.now,
+                outcome="administratively_closed",
+                rules={"claim_id": audit_claim, "exchange_outcome": "not_independently_established"},
+            ))
+            session.add(LiveReadinessEvent(user_id=1, event_key="live-order-error",
+                                          created_at=self.now, outcome="submission_uncertain",
+                                          rules={"order_id": INCIDENT_CLAIM_ID}))
+
+    def test_exact_closed_slot_requires_one_owner_acknowledgement(self):
+        self.configure(False)
+        self.closed_slot1()
+        path = ROOT + "/activate"
+        body = {"confirmation": "ENABLE REAL MONEY TRADING"}
+        acknowledgement = {**body, "acknowledged_claim": INCIDENT_CLAIM_ID}
+        with self.client() as client, patch("app.quidax_orders.QuidaxOrders.request") as exchange:
+            self.assertEqual(client.post(path, json=acknowledgement).status_code, 401)
+            self.login(client, email="trader@example.test")
+            self.assertEqual(client.post(path, json=acknowledgement).status_code, 401)
+            self.login(client)
+            status = client.get(ROOT).json()
+            self.assertEqual(status["positions"], [])
+            self.assertEqual(D(status["reserved_capital_ngn"]), 0)
+            self.assertEqual(D(status["available_capital_ngn"]), 20000)
+            self.assertEqual(D(status["slot_budget_ngn"]), 4000)
+            self.assertIsNone(status["last_order_error"])
+            self.assertEqual(status["activation_acknowledgement_claim_id"], INCIDENT_CLAIM_ID)
+            self.assertEqual(status["activation_blockers"], [])
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            self.assertEqual(client.post(path, json=acknowledgement).status_code, 403)
+            self.assertEqual(client.post(path, headers=headers, json=body).status_code, 409)
+            self.assertEqual(client.post(path, headers=headers, json={**body, "acknowledged_claim": str(uuid4())}).status_code, 422)
+            self.assertEqual(client.post(path, headers=headers, json=acknowledgement).json(),
+                             {"enabled": True, "stopped": False})
+            self.assertIsNone(client.get(ROOT).json()["activation_acknowledgement_claim_id"])
+            self.assertEqual(client.post(ROOT + "/stop", headers=headers).status_code, 200)
+            self.assertEqual(client.post(path, headers=headers, json=body).status_code, 200)
+            with Session(self.engine) as session, session.begin():
+                audit = session.get(LiveReadinessEvent, (1, ADMIN_EVENT))
+                authorization = session.get(LiveReadinessEvent, (1, ACTIVATION_OVERRIDE_EVENT))
+                self.assertEqual(audit.outcome, "administratively_closed")
+                self.assertEqual(audit.rules["exchange_outcome"], "not_independently_established")
+                self.assertEqual(authorization.outcome, "owner_authorized")
+                self.assertEqual(authorization.rules["claim_id"], INCIDENT_CLAIM_ID)
+                session.add(LiveOrder(id=str(uuid4()), user_id=1, slot=2, side="buy", state="unknown",
+                                      schedule_slot=2, quantity=QUANTITY, limit_price=PRICE, reserve=D("3999.72"),
+                                      net_target_percent=D(".35"), fee_rate=D(".001"), created_at=self.now))
+            self.assertEqual(client.post(ROOT + "/stop", headers=headers).status_code, 200)
+            self.assertEqual(client.post(path, headers=headers, json=acknowledgement).status_code, 409)
+            exchange.assert_not_called()
+
+    def test_acknowledgement_does_not_bypass_a_mismatched_incident(self):
+        self.configure(False)
+        self.closed_slot1(audit_claim=str(uuid4()))
+        with self.client() as client:
+            self.login(client)
+            status = client.get(ROOT).json()
+            self.assertIsNone(status["activation_acknowledgement_claim_id"])
+            self.assertTrue(status["activation_blockers"])
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            response = client.post(ROOT + "/activate", headers=headers, json={
+                "confirmation": "ENABLE REAL MONEY TRADING", "acknowledged_claim": INCIDENT_CLAIM_ID,
+            })
+            self.assertEqual(response.status_code, 409)
+            with Session(self.engine) as session:
+                self.assertIsNone(session.get(LiveReadinessEvent, (1, ACTIVATION_OVERRIDE_EVENT)))
 
     def test_slot1_inspection_requires_owner_csrf_and_preserves_claim(self):
         self.configure(False)
@@ -91,26 +186,6 @@ class TradingTests(TestCase):
                 self.assertIsNone(session.get(LiveReadinessEvent, (1, AUDIT)))
                 self.assertTrue(session.get(LiveAccount, 1).stopped)
 
-    def test_activation_and_stop_require_owner_csrf_and_confirmation(self):
-        self.configure(False)
-        with self.client() as client:
-            self.assertEqual(client.get(ROOT).status_code, 401)
-            self.login(client, email="trader@example.test")
-            self.assertEqual(client.post(ROOT + "/activate").status_code, 401)
-            self.login(client)
-            self.assertTrue(client.get(ROOT).json()["stopped"])
-            self.assertEqual(client.post(ROOT + "/activate").status_code, 403)
-            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
-            self.assertEqual(client.post(ROOT + "/activate", json={"confirmation": "yes"}, headers=headers).status_code, 422)
-            confirmation = {"confirmation": "ENABLE REAL MONEY TRADING"}
-            self.assertEqual(client.get(ROOT).json()["activation_blockers"], [])
-            with patch("app.quidax_orders.QuidaxOrders.request") as request:
-                response = client.post(ROOT + "/activate", json=confirmation, headers=headers)
-                request.assert_not_called()
-            self.assertEqual(response.json(), {"enabled": True, "stopped": False})
-            self.assertEqual(client.post(ROOT + "/stop").status_code, 403)
-            self.assertTrue(client.post(ROOT + "/stop", headers=headers).json()["stopped"])
-
     def test_live_dashboard_reports_verified_entry_and_live_only_totals(self):
         self.configure(True)
         with self.client() as client:
@@ -138,6 +213,14 @@ class TradingTests(TestCase):
             # SQLite's extreme Numeric precision differs slightly from PostgreSQL.
             self.assertEqual(D(position["average_entry_ngn"]).quantize(D(".01")), D("100000000.00"))
             self.assertGreater(D(position["indicative_sell_target_ngn"]), D("100000000"))
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            target = ROOT + "/positions/1/sell-target?opening_id="
+            payload = {"target_ngn": "105000000.00"}
+            self.assertEqual(client.put(target + "stale", json=payload, headers=headers).status_code, 409)
+            self.assertEqual(client.put(target + "settled-buy", json=payload, headers=headers).json()["custom_target_ngn"],
+                             "105000000.00")
+            self.assertEqual(client.delete(target + "settled-buy", headers=headers).json()["custom_target_ngn"], None)
+
 
     def test_authorization_rejection_stops_and_exposes_actionable_error(self):
         self.configure(True)
@@ -150,7 +233,7 @@ class TradingTests(TestCase):
         with patch("app.live_execution.fetch_trading_rules", return_value=RULES), patch(
             "app.live_execution.fetch_balances", return_value=BALANCES
         ):
-            for midpoint, outcome in ((100000000, "no_signal"), (99300000, "no_signal"),
+            for midpoint, outcome in ((100000000, "insufficient_observations"), (99300000, "insufficient_observations"),
                                       (99600000, "order_rejected"), (99700000, "disabled")):
                 self.assertEqual(trader.cycle(int(self.now.timestamp()), book(self.now, midpoint)), outcome)
                 self.now += timedelta(minutes=15)
@@ -242,7 +325,7 @@ class TradingTests(TestCase):
                 self.assertEqual(client.post("/api/paper/tick", headers=headers).status_code, 503)
             with patch("app.live_execution.LiveTrader.cycle", autospec=True, side_effect=LiveTrader.cycle) as cycle:
                 replay = client.post("/api/paper/tick", headers=headers)
-                self.assertEqual(replay.json(), {"status": "duplicate_or_old", "live": "no_signal"})
+                self.assertEqual(replay.json(), {"status": "duplicate_or_old", "live": "insufficient_observations"})
                 self.assertEqual(client.post("/api/paper/tick", headers=headers).json(), {"status": "duplicate_or_old"})
                 cycle.assert_called_once()
 
@@ -257,12 +340,12 @@ class TradingTests(TestCase):
             "app.quidax_orders.QuidaxOrders.submit"
         ) as submit:
             self.assertEqual(client.post("/api/paper/tick", headers=headers).json(),
-                             {"status": "processed", "live": "no_signal"})
+                             {"status": "processed", "live": "insufficient_observations"})
             self.login(client)
             check = client.get(ROOT).json()["last_schedule_check"]
             self.assertEqual(check["scheduled_at"], scheduled_at.isoformat())
             self.assertEqual(check["checked_at"], self.now.isoformat())
-            self.assertEqual(check["live_result"], "no_signal")
+            self.assertEqual(check["live_result"], "insufficient_observations")
             self.assertEqual(check["paper_result"], "processed")
             with Session(self.engine) as session:
                 self.assertEqual(session.get(PaperSchedule, 1).last_slot, int(scheduled_at.timestamp()))
@@ -302,8 +385,8 @@ class TradingTests(TestCase):
         with patch("app.live_execution.fetch_trading_rules", return_value=RULES), patch(
             "app.live_execution.fetch_balances", return_value=BALANCES
         ):
-            self.assertEqual(tick(100000000), "no_signal")
-            self.assertEqual(next_tick(99300000), "no_signal")
+            self.assertEqual(tick(100000000), "insufficient_observations")
+            self.assertEqual(next_tick(99300000), "insufficient_observations")
             self.assertEqual(next_tick(99600000), "submitted")
             with Session(self.engine) as session:
                 buy = session.scalar(select(LiveOrder))
@@ -331,6 +414,7 @@ class TradingTests(TestCase):
             self.assertEqual(next_tick(102000000), "reconciliation_blocked")
             self.assertEqual(orders.submit.call_count, 2)
             orders.find_candidate.assert_called_once()
+            orders.cancel.assert_not_called()
             with Session(self.engine) as session:
                 self.assertTrue(session.get(LiveAccount, 1).stopped)
                 self.assertEqual(len(session.scalars(select(LiveExecution)).all()), 1)
@@ -370,6 +454,45 @@ class TradingTests(TestCase):
                     self.assertEqual(session.get(LiveAccount, 1).stopped, owner_stopped)
                     self.assertEqual(session.get(LivePosition, (1, 1)).cost, D(1001))
                 orders.submit.assert_not_called()
+
+    def test_timed_out_order_keeps_reserve_until_cancellation_is_confirmed(self):
+        self.configure(True)
+        claim = str(uuid4())
+        with Session(self.engine) as session, session.begin():
+            session.add(LiveOrder(id=claim, user_id=1, slot=1, side="buy", state="submitted",
+                                  exchange_id="known-id", schedule_slot=1, quantity=D(".00002"),
+                                  limit_price=D(100000000), reserve=D(2002), net_target_percent=D(".35"),
+                                  fee_rate=D(".001"), created_at=self.now - timedelta(minutes=31)))
+        orders = Mock()
+        orders.terminal_fills.side_effect = [OpenOrder("wait", D(0)), OpenOrder("pending_cancel", D(0)), []]
+        trader = LiveTrader(self.engine, self.settings, lambda: self.now, orders=orders)
+        self.assertEqual(trader.cycle(int(self.now.timestamp()), None), "cancellation_requested")
+        orders.cancel.assert_called_once_with(KEY, "known-id")
+        with Session(self.engine) as session:
+            self.assertEqual(session.get(LiveOrder, claim).state, "submitted")
+            self.assertIsNone(session.get(LivePosition, (1, 1)))
+        self.now += timedelta(minutes=15)
+        self.assertEqual(trader.cycle(int(self.now.timestamp()), None), "open_at_exchange")
+        self.now += timedelta(minutes=15)
+        self.assertEqual(trader.cycle(int(self.now.timestamp()), None), "reconciled")
+        with Session(self.engine) as session:
+            self.assertEqual(session.get(LiveOrder, claim).state, "settled")
+            self.assertIsNone(session.get(LivePosition, (1, 1)))
+        orders.cancel.assert_called_once()
+        orders.submit.assert_not_called()
+
+    def test_live_controls_require_csrf_and_do_not_change_paper_controls(self):
+        self.configure(True)
+        with self.client() as client:
+            self.login(client)
+            change = {"side": "buying", "enabled": "false"}
+            self.assertEqual(client.post(ROOT + "/controls", json=change).status_code, 403)
+            paper_before = client.get("/api/status").json()
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": paper_before["csrf_token"]}
+            self.assertEqual(client.post(ROOT + "/controls", headers=headers, json=change).json(),
+                             {"buying": False, "selling": True})
+            self.assertEqual(client.get(ROOT).json()["controls"], {"buying": False, "selling": True})
+            self.assertEqual(client.get("/api/status").json()["controls"], paper_before["controls"])
 
     def test_terminal_sell_records_actual_fees_and_realized_trade(self):
         self.configure(True)

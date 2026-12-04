@@ -18,6 +18,8 @@ from .models import LiveReadinessEvent, OWNER_ID, User
 from .quidax_orders import ORDER_SCAN_STATES
 from .quidax_wallet import NoRedirect, WalletError, fetch_balances
 
+ADMIN_EVENT = "slot1-admin-close-20261204"
+ACTIVATION_OVERRIDE_EVENT = "slot1-activation-override"
 INCIDENT_CLAIM_ID = "73b2a0a6-1347-4403-a109-ab2ce7e90043"
 START = datetime(2026, 12, 4, 1, 12, tzinfo=UTC)
 END = datetime(2026, 12, 4, 1, 15, tzinfo=UTC)

@@ -124,9 +124,9 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
 
     schedule_log = logging.getLogger("uvicorn.error")
 
-    def record_schedule(slot, paper_result, live_result):
+    def record_schedule(slot, paper_result, live_result, book=None, observed_at=None):
         try:
-            live_trader.record_schedule(slot, paper_result, live_result)
+            live_trader.record_schedule(slot, paper_result, live_result, book, observed_at)
         except SQLAlchemyError:
             schedule_log.warning("trading schedule diagnostic write failed slot=%s", slot)
         log = schedule_log.warning if live_result in {
@@ -161,10 +161,12 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
             raise HTTPException(503, "Paper database unavailable")
         schedule_log.info("trading schedule received slot=%s", slot)
         book = None
+        observed_at = None
 
         def scheduled_book():
-            nonlocal book
+            nonlocal book, observed_at
             book = monitor.exchange.order_book(BTC_NGN)
+            observed_at = clock()
             return book
 
         try:
@@ -194,7 +196,7 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
                 live_result = "database_unavailable"
             except Exception:
                 live_result = "evaluation_failed"
-            record_schedule(slot, result, live_result)
+            record_schedule(slot, result, live_result, book, observed_at)
         if result == "market_unavailable":
             raise HTTPException(503, "Fresh Quidax depth unavailable")
         if live_result in {"database_unavailable", "evaluation_failed"}:

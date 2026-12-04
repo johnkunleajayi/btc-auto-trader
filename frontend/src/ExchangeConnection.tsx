@@ -1,5 +1,4 @@
 import LiveTrading, { type LiveStatus } from "./LiveTrading"
-import LiveReadiness from "./LiveReadiness"
 import { useEffect, useState, type FormEvent } from 'react'
 
 type Snapshot = {
@@ -22,7 +21,6 @@ export default function ExchangeConnection({ csrf, liveStatus, refreshLive }: {
   const [editing, setEditing] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState(false)
-  const [amount, setAmount] = useState('')
 
   async function read() {
     const response = await fetch('/api/exchange', { cache: 'no-store' })
@@ -35,7 +33,6 @@ export default function ExchangeConnection({ csrf, liveStatus, refreshLive }: {
     read().then(snapshot => {
       if (active) {
         setData(snapshot)
-        setAmount(snapshot.live_capital_ngn ?? '')
       }
     }).catch(() => {
       if (active) {
@@ -61,7 +58,6 @@ export default function ExchangeConnection({ csrf, liveStatus, refreshLive }: {
       if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Exchange request failed')
       setData(result)
       void refreshLive().catch(() => {})
-      if (path !== '/balances') setAmount(result.live_capital_ngn ?? '')
       setEditing(false)
       setMessage(success)
     } catch (problem) {
@@ -83,7 +79,6 @@ export default function ExchangeConnection({ csrf, liveStatus, refreshLive }: {
     void change('/credentials', 'PUT', 'Quidax wallet access verified.', { api_key: key })
   }
 
-  const preview = Math.floor(Number(amount) * 100 / 5) / 100
   return (
     <section id="exchange" className="panel exchange-panel" aria-labelledby="exchange-title">
       <div className="exchange-heading">
@@ -115,22 +110,12 @@ export default function ExchangeConnection({ csrf, liveStatus, refreshLive }: {
             {!editing && <button className="button" onClick={() => setEditing(true)} disabled={busy}>Replace Credentials</button>}
             <button className="button" onClick={() => void change('/credentials', 'DELETE', 'Quidax disconnected. Revoke the key in Quidax if it is no longer needed.')} disabled={busy}>Disconnect</button>
           </div>
-          <form className="exchange-form" onSubmit={event => {
-            event.preventDefault()
-            void change('/live-capital', 'PUT', 'Live capital limit saved.', { amount_ngn: amount })
-          }}>
-            <label htmlFor="live-capital">Authorized live-trading capital (NGN)</label>
-            <input id="live-capital" type="text" inputMode="decimal" pattern="[0-9]{1,12}([.][0-9]{1,2})?" required value={amount} onChange={event => setAmount(event.target.value)} disabled={busy} />
-            <p>{data.position_count} positions · {Number.isFinite(preview) && amount ? ngn.format(preview) : '—'} per position</p>
-            <p>Minimum {ngn.format(20000)}. Saving sets the live spending ceiling. Funds stay in Quidax.</p>
-            <button className="button primary" type="submit" disabled={busy}>Save Live Capital Limit</button>
-          </form>
+
         </>}
       </> : !message && <p role="status">Checking exchange status…</p>}
       {busy && <p role="status">Checking exchange settings…</p>}
       {message && <p role={error ? 'alert' : 'status'}>{message}</p>}
       <LiveTrading csrf={csrf} status={liveStatus} refresh={refreshLive} />
-      <LiveReadiness csrf={csrf} />
     </section>
   )
 }
