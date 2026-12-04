@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from .config import POSITION_LIMIT
 from .exchange import BTC_NGN, MarketDataError
-from .live_models import LiveAccount, LiveOrder, LivePosition
+from .live_models import LiveAccount, LiveOrder, LivePosition, current_cycle
 from .live_rules import MIN_CAPITAL, fetch_trading_rules
 from .models import ExchangeAccount, User
 from .quidax_wallet import WalletError, fetch_balances
@@ -128,7 +128,7 @@ def exchange_router(auth, engine, settings, market, clock, wallet_reader=fetch_b
                     if live is not None and (live.enabled or session.scalar(
                         select(LivePosition.slot).where(LivePosition.user_id == user_id).limit(1)
                     ) is not None or session.scalar(select(LiveOrder.id).where(
-                        LiveOrder.user_id == user_id, LiveOrder.state.in_(("claimed", "submitted", "unknown")),
+                        LiveOrder.user_id == user_id, current_cycle(user_id), LiveOrder.state.in_(("claimed", "submitted", "unknown")),
                     ).limit(1)) is not None):
                         raise HTTPException(409, "Live trading must be disabled and live exposure reconciled before changing credentials")
                 if action == "disconnect":

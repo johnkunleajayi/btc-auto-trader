@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from .config import POSITION_LIMIT, SCHEDULE_SECONDS
 from .exchange import MarketDataError
 from .exchange_accounts import credential_cipher, fields, slot_budget, unseal
-from .live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
+from .live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition, LIVE_CYCLE_RESET, current_cycle
 from .live_rules import MIN_CAPITAL, TAKER_FEE, fetch_trading_rules
 from .models import ExchangeAccount, LiveReadinessEvent, OWNER_EMAIL, OWNER_ID, TradingSettings, User
 from .order_diagnostic import CLAIM_ID as DIAGNOSTIC_CLAIM_ID, inspect_recorded_order
@@ -41,6 +41,8 @@ LEDGER_STEP = Decimal("0.000000000000000001")
 
 
 def slot1_activation_status(session, user_id):
+    if session.get(LiveReadinessEvent, (user_id, LIVE_CYCLE_RESET)):
+        return "clear"
     close = session.get(LiveReadinessEvent, (user_id, ADMIN_EVENT))
     if close is None:
         return "clear"
@@ -72,8 +74,14 @@ def recovery_key(order):
     return "lr-" + order.id.replace("-", "")
 
 
+def order_in_current_cycle(session, order):
+    return session.scalar(select(LiveOrder.id).where(
+        LiveOrder.id == order.id, current_cycle(order.user_id),
+    )) is not None
+
+
 def pending_orders(user_id):
-    return select(LiveOrder).where(LiveOrder.user_id == user_id, LiveOrder.state.in_(PENDING))
+    return select(LiveOrder).where(LiveOrder.user_id == user_id, current_cycle(user_id), LiveOrder.state.in_(PENDING))
 
 
 def locked_user(session, user_id):
@@ -180,7 +188,7 @@ class LiveTrader:
             if not state:
                 return False
             if (not state.enabled or state.stopped or state.last_slot >= slot) and not session.scalar(
-                select(LiveOrder.id).where(LiveOrder.user_id == OWNER_ID, LiveOrder.state.in_(PENDING)).limit(1)
+                pending_orders(OWNER_ID).with_only_columns(LiveOrder.id).limit(1)
             ):
                 return False
             event = session.get(LiveReadinessEvent, (OWNER_ID, LIVE_SCHEDULE_EVENT))
@@ -287,6 +295,12 @@ class LiveTrader:
             sync.rules = {"ngn_available": balances["ngn_available"]}
             if not self.fresh(book):
                 return "unsuitable_quote"
+            reset = session.get(LiveReadinessEvent, (OWNER_ID, LIVE_CYCLE_RESET))
+            if reset:
+                external_btc = Decimal(reset.rules["external_btc"])
+                balances = {**balances, "btc_available": str(max(
+                    Decimal(0), Decimal(balances["btc_available"]) - external_btc,
+                ))}
             plan = plan_order(positions, rules, book, balances, account.live_capital_ngn, fee_rate, strategy, signal, self.settings.max_spread_percent, selling=state.selling,
                               excluded_slots={order.slot for order in pending})
             if not plan:
@@ -307,7 +321,7 @@ class LiveTrader:
             state = session.get(LiveAccount, OWNER_ID)
             order = session.get(LiveOrder, claim)
             account = session.get(ExchangeAccount, OWNER_ID)
-            if order is None or order.state != "claimed":
+            if order is None or order.state != "claimed" or not order_in_current_cycle(session, order):
                 return "claim_unavailable"
             committed = session.scalar(select(func.coalesce(func.sum(LivePosition.cost), 0)).where(
                 LivePosition.user_id == OWNER_ID,
@@ -445,7 +459,7 @@ class LiveTrader:
             if executions != incoming:
                 raise UncertainOrder(category="settlement_conflict", field="trades")
             return order.side == "buy" and sum(fill.ngn_movement(order.side) for fill in fills) > order.reserve
-        if executions or order.state not in PENDING:
+        if executions or order.state not in PENDING or not order_in_current_cycle(session, order):
             raise UncertainOrder(category="settlement_conflict", field="trades")
         if incoming and session.scalar(
             select(LiveExecution.order_id).join(LiveOrder, LiveOrder.id == LiveExecution.order_id).where(
@@ -511,7 +525,7 @@ def live_position_summary(position, estimated_fee, entry_price, opening_id=None,
 
 def opening_buy(user_id, slot):
     return select(LiveOrder).where(
-        LiveOrder.user_id == user_id, LiveOrder.slot == slot, LiveOrder.side == "buy",
+        LiveOrder.user_id == user_id, current_cycle(user_id), LiveOrder.slot == slot, LiveOrder.side == "buy",
         LiveOrder.state == "settled",
         select(LiveExecution.order_id).where(LiveExecution.order_id == LiveOrder.id).exists(),
     )
@@ -590,6 +604,60 @@ def live_router(auth, trader):
         except SQLAlchemyError:
             raise HTTPException(503, "Live control unavailable") from None
 
+    @router.post("/fresh-start")
+    async def fresh_start(request: Request):
+        user_id = await run_in_threadpool(auth.require, request, csrf=True)
+        if user_id != OWNER_ID:
+            raise HTTPException(403, "Owner access required.")
+        await fields(request, confirm="retire-live-cycle")
+
+        def reset():
+            try:
+                with Session(trader.engine) as session, session.begin(), localcontext() as context:
+                    context.prec = 64
+                    locked_user(session, user_id)
+                    previous = session.get(LiveReadinessEvent, (user_id, LIVE_CYCLE_RESET))
+                    if previous:
+                        return {"reset": "already_applied"}
+                    state = session.get(LiveAccount, user_id)
+                    if not state or not state.stopped:
+                        raise HTTPException(409, "Stop live trading before retiring the old cycle.")
+                    account = session.get(ExchangeAccount, user_id)
+                    key = trader.credential(account)
+                    if not key or account.status != "verified":
+                        raise HTTPException(409, "The verified Quidax connection is unavailable.")
+                    balances = fetch_balances(key)
+                    if any(Decimal(balances[f"{asset}_locked"]) for asset in ("btc", "ngn")):
+                        raise HTTPException(409, "Quidax reports locked funds. The cycle was left intact.")
+                    positions = session.scalars(select(LivePosition).where(LivePosition.user_id == user_id)).all()
+                    audit = [{field: str(value) if isinstance(value, Decimal) else value
+                              for field in ("slot", "quantity", "cost", "net_target_percent", "custom_sell_target_ngn")
+                              for value in (getattr(position, field),)} for position in positions]
+                    for position in positions:
+                        session.delete(position)
+                    now = trader.clock()
+                    latest_order = session.scalar(select(func.max(LiveOrder.created_at)).where(LiveOrder.user_id == user_id))
+                    if latest_order and utc_string(latest_order) >= utc_string(now):
+                        raise HTTPException(409, "The live ledger clock has not advanced beyond its newest order.")
+                    events = {}
+                    for event_key in (LIVE_ORDER_ERROR, LIVE_RECOVERY_EVENT, LIVE_SCHEDULE_EVENT, LIVE_MARKET_SYNC):
+                        event = session.get(LiveReadinessEvent, (user_id, event_key))
+                        if event:
+                            events[event_key] = {"at": utc_string(event.created_at), "outcome": event.outcome, "rules": event.rules}
+                            session.delete(event)
+                    account.balances, account.synced_at = balances, now
+                    state.enabled, state.stopped, state.samples = False, True, []
+                    session.add(LiveReadinessEvent(
+                        user_id=user_id, event_key=LIVE_CYCLE_RESET, created_at=now,
+                        outcome="retired", rules={"positions": audit, "events": events, "external_btc": balances["btc_available"],
+                                                  "exchange_outcome": "not_independently_established"},
+                    ))
+                    return {"reset": "applied", "enabled": False}
+            except (SQLAlchemyError, WalletError):
+                raise HTTPException(503, "Fresh start could not verify the ledger and Quidax balances.") from None
+
+        return await run_in_threadpool(reset)
+
     @router.get("")
     def status(request: Request):
         user_id = auth.require(request)
@@ -598,7 +666,7 @@ def live_router(auth, trader):
                 state = session.get(LiveAccount, user_id)
                 positions = session.scalars(select(LivePosition).where(LivePosition.user_id == user_id)
                                             .order_by(LivePosition.slot)).all()
-                recent = session.scalars(select(LiveOrder).where(LiveOrder.user_id == user_id)
+                recent = session.scalars(select(LiveOrder).where(LiveOrder.user_id == user_id, current_cycle(user_id))
                                          .order_by(LiveOrder.created_at.desc()).limit(20)).all()
                 account = session.get(ExchangeAccount, user_id)
                 capital = account.live_capital_ngn if account and account.live_capital_ngn is not None else Decimal(0)
@@ -615,14 +683,14 @@ def live_router(auth, trader):
                     recovery = (session.get(LiveReadinessEvent, (user_id, recovery_key(pending)))
                                 or session.get(LiveReadinessEvent, (user_id, LIVE_RECOVERY_EVENT)))
                 reserved = session.scalar(select(func.coalesce(func.sum(LiveOrder.reserve), 0)).where(
-                    LiveOrder.user_id == user_id, LiveOrder.state.in_(PENDING),
+                    LiveOrder.user_id == user_id, current_cycle(user_id), LiveOrder.state.in_(PENDING),
                 ))
                 quantity, committed = session.execute(
                     select(func.coalesce(func.sum(LivePosition.quantity), 0),
                            func.coalesce(func.sum(LivePosition.cost), 0)).where(LivePosition.user_id == user_id)
                 ).one()
                 realized = session.scalar(select(func.coalesce(func.sum(LiveOrder.realized_profit), 0)).where(
-                    LiveOrder.user_id == user_id, LiveOrder.state == "settled", LiveOrder.side == "sell",
+                    LiveOrder.user_id == user_id, current_cycle(user_id), LiveOrder.state == "settled", LiveOrder.side == "sell",
                 ))
                 schedule = session.get(LiveReadinessEvent, (user_id, LIVE_SCHEDULE_EVENT))
                 estimated_fee = trader.estimated_fee_rate()
@@ -648,6 +716,7 @@ def live_router(auth, trader):
                 if (account and sync and sync.rules and (not account.synced_at
                         or utc_string(sync.created_at) >= utc_string(account.synced_at))):
                     cash = sync.rules.get("ngn_available", cash)
+                cycle_reset = session.get(LiveReadinessEvent, (user_id, LIVE_CYCLE_RESET))
                 return {
                     "mode": "disabled" if not state or not state.enabled else
                             "recovering" if pending else "stopped" if state.stopped else
@@ -656,7 +725,9 @@ def live_router(auth, trader):
                                                                   "exchange_unavailable", "unsuitable_quote", "paper_failed"}
                             ) else "active",
                     "reserved_capital_ngn": str(reserved),
-                    "available_capital_ngn": str(max(Decimal(0), capital - committed - reserved)),
+                    "available_capital_ngn": str(max(Decimal(0), min(capital - committed - reserved,
+                            Decimal(cash) - reserved if cash is not None and account and account.status == "verified"
+                            else Decimal(0)))) if cycle_reset else str(max(Decimal(0), capital - committed - reserved)),
                     "last_quidax_sync_at": utc_string(sync.created_at) if sync else None,
                     "recovery": {
                         "outcome": recovery.outcome,
@@ -772,7 +843,7 @@ def live_router(auth, trader):
                 state = session.get(LiveAccount, user_id)
                 order = session.get(LiveOrder, claim_id)
                 if (not state or state.enabled and not state.stopped or not order
-                        or order.user_id != user_id or order.state not in PENDING or order.exchange_id):
+                        or order.user_id != user_id or not order_in_current_cycle(session, order) or order.state not in PENDING or order.exchange_id):
                     raise HTTPException(409, "Stop live trading and select an unresolved submission without an exchange ID.")
                 if session.scalar(select(LiveOrder.id).where(LiveOrder.exchange_id == exchange_id)):
                     raise HTTPException(409, "This Quidax order is already linked to a live claim.")

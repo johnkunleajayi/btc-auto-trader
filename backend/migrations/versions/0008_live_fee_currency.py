@@ -8,6 +8,8 @@ branch_labels = depends_on = None
 
 
 def upgrade():
+    if op.get_context().dialect.name == "postgresql":
+        op.execute("SET LOCAL lock_timeout = '5s'")
     op.add_column("live_executions", sa.Column("fee_currency", sa.String(3), server_default="NGN", nullable=False))
 
 

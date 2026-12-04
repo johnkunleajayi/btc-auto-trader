@@ -2,10 +2,10 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import true, BigInteger, CheckConstraint, ForeignKey, JSON, Numeric, String, UniqueConstraint
+from sqlalchemy import or_, select, true, BigInteger, CheckConstraint, ForeignKey, JSON, Numeric, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .models import Base
+from .models import Base, LiveReadinessEvent
 
 AMOUNT = Numeric(38, 18)
 
@@ -80,3 +80,13 @@ class LiveExecution(Base):
     gross: Mapped[Decimal] = mapped_column(AMOUNT)
     fee: Mapped[Decimal] = mapped_column(AMOUNT)
     fee_currency: Mapped[str] = mapped_column(String(3), server_default="NGN")
+
+
+LIVE_CYCLE_RESET = "live-cycle-reset"
+
+
+def current_cycle(user_id):
+    reset_at = select(LiveReadinessEvent.created_at).where(
+        LiveReadinessEvent.user_id == user_id, LiveReadinessEvent.event_key == LIVE_CYCLE_RESET,
+    ).scalar_subquery()
+    return or_(reset_at.is_(None), LiveOrder.created_at > reset_at)

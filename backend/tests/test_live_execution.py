@@ -73,6 +73,53 @@ class TradingTests(TestCase):
             self.assertEqual(client.post(ROOT + "/stop").status_code, 403)
             self.assertTrue(client.post(ROOT + "/stop", headers=headers).json()["stopped"])
 
+    def test_fresh_start_keeps_audit_and_separates_later_orders(self):
+        self.configure(False)
+        self.closed_slot1()
+        old_id = str(uuid4())
+        with Session(self.engine) as session, session.begin():
+            session.add(LivePosition(user_id=1, slot=2, quantity=D(".0001"), cost=D(3000),
+                                     net_target_percent=D(".35")))
+            session.add(LiveOrder(id=old_id, user_id=1, slot=1, side="buy", state="unknown",
+                                  schedule_slot=2, quantity=QUANTITY, limit_price=PRICE,
+                                  reserve=D("3999.76"), net_target_percent=D(".35"), fee_rate=D(".001"),
+                                  created_at=self.now))
+        self.now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+        path = ROOT + "/fresh-start"
+        body = {"confirm": "retire-live-cycle"}
+        wallet = {**BALANCES, "ngn_available": "9000", "ngn_locked": "0", "btc_locked": "0"}
+        with self.client() as client, patch("app.live_execution.fetch_balances", return_value=wallet) as read, \
+                patch("app.quidax_orders.QuidaxOrders.request") as trading:
+            self.assertEqual(client.post(path, json=body).status_code, 401)
+            self.login(client)
+            self.assertEqual(client.post(path, json=body).status_code, 403)
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            with patch("app.live_execution.fetch_balances", return_value={**wallet, "ngn_locked": "1"}):
+                self.assertEqual(client.post(path, json=body, headers=headers).status_code, 409)
+            self.assertEqual(client.post(path, json=body, headers=headers).json()["reset"], "applied")
+            self.assertEqual(client.post(path, json=body, headers=headers).json()["reset"], "already_applied")
+            read.assert_called_once_with(KEY)
+            status = client.get(ROOT).json()
+            self.assertEqual((status["positions"], status["orders"], status["trades"]), ([], [], []))
+            self.assertEqual(D(status["reserved_capital_ngn"]), 0)
+            self.assertEqual(D(status["available_capital_ngn"]), 9000)
+            self.assertFalse(status["enabled"])
+            with Session(self.engine) as session, session.begin():
+                self.assertEqual(session.get(LiveOrder, old_id).state, "unknown")
+                reset = session.get(LiveReadinessEvent, (1, "live-cycle-reset"))
+                self.assertEqual(reset.rules["external_btc"], "1")
+                self.assertEqual(reset.rules["positions"][0]["slot"], 2)
+                self.assertIsNotNone(session.get(LiveReadinessEvent, (1, ADMIN_EVENT)))
+                for slot, side in ((3, "buy"), (4, "sell")):
+                    session.add(LiveOrder(id=str(uuid4()), user_id=1, slot=1, side=side, state="settled",
+                                          schedule_slot=slot, quantity=QUANTITY, limit_price=PRICE, reserve=D(0),
+                                          net_target_percent=D(".35"), fee_rate=D(".001"),
+                                          realized_profit=D(12) if side == "sell" else None,
+                                          created_at=reset.created_at + timedelta(minutes=slot)))
+            self.assertEqual(len(client.get(ROOT).json()["orders"]), 2)
+            self.assertEqual(D(client.get(ROOT).json()["realized_profit_ngn"]), 12)
+            trading.assert_not_called()
+
     def closed_slot1(self, *, audit_claim=INCIDENT_CLAIM_ID):
         created = datetime(2026, 12, 4, 1, 13, tzinfo=UTC)
         with Session(self.engine) as session, session.begin():
