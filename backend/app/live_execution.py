@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
 from fastapi import APIRouter, HTTPException, Request
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -19,6 +19,7 @@ from .models import ExchangeAccount, LiveReadinessEvent, OWNER_EMAIL, OWNER_ID, 
 from .paper import entry_cost_acceptable, entry_signal
 from .quidax_orders import ORDER_SCAN_STATES, OpenOrder, QuidaxOrders, UncertainOrder
 from .quidax_wallet import WalletError, fetch_balances
+from .slot1_incident import INCIDENT_CLAIM_ID, Blocked as IncidentBlocked, load_claim, review_exchange
 
 PENDING = ("claimed", "submitted", "unknown")
 ORDER_READ_ERRORS = {
@@ -550,6 +551,33 @@ def live_router(auth, trader):
                 return {"reconciled": True}
         except SQLAlchemyError:
             raise HTTPException(503, "Live reconciliation unavailable") from None
+
+    @router.post("/incidents/" + INCIDENT_CLAIM_ID + "/inspect")
+    def inspect_slot1(request: Request):
+        user_id = auth.require(request, csrf=True)
+        try:
+            with Session(trader.engine) as session:
+                if trader.engine.dialect.name == "postgresql":
+                    session.execute(text("SET TRANSACTION READ ONLY"))
+                _, already = load_claim(session, INCIDENT_CLAIM_ID)
+                if already:
+                    return {"claim_id": INCIDENT_CLAIM_ID, "status": "already_resolved"}
+                account = session.get(ExchangeAccount, user_id)
+                key = trader.credential(account) if account and account.status == "verified" else None
+            if not key:
+                raise HTTPException(409, "The saved verified Quidax connection is unavailable.")
+            review = review_exchange(key)
+        except IncidentBlocked as error:
+            raise HTTPException(409, str(error)) from None
+        except WalletError:
+            raise HTTPException(502, "Quidax wallet evidence could not be verified.") from None
+        except SQLAlchemyError:
+            raise HTTPException(503, "Incident lookup unavailable.") from None
+        return {
+            "claim_id": INCIDENT_CLAIM_ID, "status": "unresolved",
+            "possible_orders": review["possible_orders"], "possible_fills": review["possible_fills"],
+            "wallets_stable": review["wallets_stable"], "wallets_unlocked": review["wallets_unlocked"],
+        }
 
     @router.post("/recover")
     async def recover_order(request: Request):

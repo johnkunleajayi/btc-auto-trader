@@ -15,8 +15,9 @@ from app.exchange_accounts import credential_cipher, seal
 from app.live_execution import LiveTrader, plan_order
 from app.live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
 from app.live_rules import TradingRules
-from app.models import ExchangeAccount, PaperSchedule, TradingSettings, User
+from app.models import ExchangeAccount, LiveReadinessEvent, PaperSchedule, TradingSettings, User
 from app.quidax_orders import Fill, OpenOrder, QuidaxOrders, UncertainOrder
+from app.slot1_incident import AUDIT, INCIDENT_CLAIM_ID, PRICE, QUANTITY
 import test_owner
 
 D = Decimal
@@ -48,6 +49,39 @@ class TradingTests(TestCase):
             session.add(TradingSettings(user_id=1))
             if enabled:
                 session.add(LiveAccount(user_id=1, enabled=True, stopped=False))
+
+    def test_slot1_inspection_requires_owner_csrf_and_preserves_claim(self):
+        self.configure(False)
+        with Session(self.engine) as session, session.begin():
+            session.add(LiveAccount(user_id=1, enabled=True, stopped=True))
+            session.add(LiveOrder(id=INCIDENT_CLAIM_ID, user_id=1, slot=1, side="buy",
+                                  state="unknown", schedule_slot=1, quantity=QUANTITY,
+                                  limit_price=PRICE, reserve=D("3999.72"), net_target_percent=D(".35"),
+                                  fee_rate=D(".001"), created_at=datetime(2026, 12, 4, 1, 13, tzinfo=UTC)))
+
+        path = ROOT + "/incidents/" + INCIDENT_CLAIM_ID + "/inspect"
+        evidence = {"possible_orders": 0, "possible_fills": 0, "wallets_stable": True,
+                    "wallets_unlocked": True, "raw_balance": "private"}
+        with self.client() as client, patch("app.live_execution.review_exchange", return_value=evidence) as review:
+            self.assertEqual(client.post(path).status_code, 401)
+            self.login(client, email="trader@example.test")
+            self.assertEqual(client.post(path).status_code, 401)
+            self.login(client)
+            self.assertEqual(client.post(path).status_code, 403)
+            review.assert_not_called()
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            response = client.post(path, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+            self.assertEqual(response.json(), {"claim_id": INCIDENT_CLAIM_ID, "status": "unresolved",
+                                               "possible_orders": 0, "possible_fills": 0,
+                                               "wallets_stable": True, "wallets_unlocked": True})
+            review.assert_called_once_with(KEY)
+            with Session(self.engine) as session:
+                claim = session.get(LiveOrder, INCIDENT_CLAIM_ID)
+                self.assertEqual((claim.state, claim.exchange_id, claim.reserve.quantize(D(".01"))), ("unknown", None, D("3999.72")))
+                self.assertIsNone(session.get(LiveReadinessEvent, (1, AUDIT)))
+                self.assertTrue(session.get(LiveAccount, 1).stopped)
 
     def test_activation_and_stop_require_owner_csrf_and_confirmation(self):
         self.configure(False)
