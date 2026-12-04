@@ -72,7 +72,7 @@ class TradingTests(TestCase):
             self.assertEqual(client.post(path + "?diagnostic=1").status_code, 403)
             review.assert_not_called()
             headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
-            with patch("app.live_execution.diagnose_wait_history", return_value={"upstream_http_status": 200}) as diagnostic:
+            with patch("app.live_execution.diagnose_exchange_history", return_value={"upstream_http_status": 200}) as diagnostic:
                 response = client.post(path + "?diagnostic=1", headers=headers)
                 self.assertEqual(response.json(), {"claim_id": INCIDENT_CLAIM_ID, "status": "unresolved",
                                                    "diagnostic": {"upstream_http_status": 200}})

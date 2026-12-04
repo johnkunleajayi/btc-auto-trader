@@ -1,15 +1,18 @@
 import json
 from email.message import Message
+from io import BytesIO
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
-from app.slot1_incident import ORDER_SCAN_STATES, Blocked, diagnose_wait_history, history, review_exchange
+from app.slot1_incident import ORDER_SCAN_STATES, Blocked, diagnose_exchange_history, diagnose_history_page, history, review_exchange
 
 
 def response(rows, headers):
     fixture = MagicMock()
     fixture.status = 200
+    fixture.__enter__.return_value = fixture
     fixture.read.return_value = json.dumps({"status": "success", "message": "Success", "data": rows}).encode()
     fixture.headers = Message()
     for name, value in headers.items():
@@ -123,7 +126,8 @@ class QuidaxPaginationTests(TestCase):
         with self.assertRaisesRegex(Blocked, r"Quidax order history \(wait\), requested page 1: missing or invalid X-Total-Pages"):
             list(history("private-key", "/users/me/orders",
                          {"market": "btcngn", "state": "wait", "order_by": "desc"}))
-        evidence = diagnose_wait_history("private-key")
+        evidence = diagnose_history_page("private-key", "/users/me/orders",
+                                         {"market": "btcngn", "state": "wait", "order_by": "desc"}, 1)
         self.assertEqual(evidence["upstream_http_status"], 200)
         self.assertEqual(evidence["query"], {"market": "btcngn", "state": "wait", "order_by": "desc",
                                              "page": 1, "per_page": 100})
@@ -132,3 +136,60 @@ class QuidaxPaginationTests(TestCase):
         self.assertEqual(evidence["json_structure"]["data_item_count"], 1)
         self.assertEqual(evidence["json_structure"]["pagination"]["meta"], {"total_pages": 1, "next_page": None})
         self.assertNotIn("private-", json.dumps(evidence))
+
+
+    @patch("app.slot1_incident.fetch_balances")
+    @patch("app.slot1_incident.build_opener")
+    def test_diagnostic_collects_all_sources_even_on_provider_and_transport_errors(self, opener, balances):
+        balances.side_effect = [
+            {"ngn_available": "76543.21", "ngn_locked": "0", "btc_available": "0", "btc_locked": "0"},
+            {"ngn_available": "76542.21", "ngn_locked": "0", "btc_available": "0", "btc_locked": "0"},
+        ]
+
+        def upstream(request, timeout):
+            parts = urlsplit(request.full_url)
+            query = parse_qs(parts.query)
+            state = query.get("state", ["trades"])[0]
+            page = query["page"][0]
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(timeout, 4)
+            if state == "done" and page == "1":
+                fixture = response([{"id": "private-order"}], {})
+                fixture.read.return_value = b'{"status":"success","data":[{"id":"private-order"}],"meta":{"total_pages":2}}'
+                return fixture
+            if state == "cancel":
+                headers = Message()
+                headers["X-Page"] = "1"
+                raise HTTPError(request.full_url, 429, "private-error", headers,
+                                BytesIO(b'{"status":"error","message":"private-error"}'))
+            if state == "expired":
+                raise TimeoutError("private-timeout")
+            if state == "trades" and page == "1":
+                return response([{"id": "private-fill"}],
+                                {"X-Page": "1", "X-Next-Page": "2", "X-Total-Pages": "2"})
+            if state == "trades":
+                return response([{"id": "private-fill-2"}],
+                                {"X-Page": "2", "X-Next-Page": "", "X-Total-Pages": "2"})
+            if state == "pending_cancel":
+                fixture = response([], {})
+                fixture.read.return_value = b"<html>private-error</html>"
+                return fixture
+            return response([], {})
+
+        opener.return_value.open.side_effect = upstream
+        result = diagnose_exchange_history("private-key")
+        orders = result["order_history"]
+        self.assertEqual(set(orders), set(ORDER_SCAN_STATES))
+        self.assertEqual(opener.return_value.open.call_count, len(ORDER_SCAN_STATES) + 3)
+        self.assertEqual(orders["wait"][0]["json_structure"]["data_item_count"], 0)
+        self.assertEqual(orders["done"][0]["json_structure"]["pagination"]["meta"], {"total_pages": 2})
+        self.assertEqual([page["query"]["page"] for page in orders["done"]], [1, 2])
+        self.assertEqual(orders["cancel"][0]["upstream_http_status"], 429)
+        self.assertEqual(orders["expired"][0]["transport_error"], "upstream response unavailable")
+        self.assertEqual(orders["pending_cancel"][0]["json_structure"]["format"], "invalid_json")
+        self.assertEqual([page["query"]["page"] for page in result["trade_history"]], [1, 2])
+        self.assertEqual(result["wallet_checks"], {"before": "ok", "after": "ok",
+                                                   "stable": False, "unlocked_after": True})
+        serialized = json.dumps(result)
+        self.assertNotIn("private-", serialized)
+        self.assertNotIn("76543.21", serialized)

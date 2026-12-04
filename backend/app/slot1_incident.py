@@ -1,8 +1,10 @@
 """Read-only matching and exchange evidence for the December 4 Slot 1 incident."""
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal, ROUND_HALF_UP
+from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener
@@ -14,7 +16,7 @@ from .exchange import BASE_URL
 from .live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
 from .models import LiveReadinessEvent, OWNER_ID, User
 from .quidax_orders import ORDER_SCAN_STATES
-from .quidax_wallet import NoRedirect, fetch_balances
+from .quidax_wallet import NoRedirect, WalletError, fetch_balances
 
 INCIDENT_CLAIM_ID = "73b2a0a6-1347-4403-a109-ab2ce7e90043"
 START = datetime(2026, 12, 4, 1, 12, tzinfo=UTC)
@@ -29,7 +31,9 @@ ORDER_FILTERS = {"market": "btcngn", "state": ORDER_SCAN_STATES[0], "order_by": 
 PAGINATION_HEADERS = ("x-page", "x-next-page", "x-prev-page", "x-per-page",
                       "x-total-pages", "x-total", "x-total-count", "link", "content-range")
 PAGINATION_FIELDS = ("page", "current_page", "per_page", "next_page", "prev_page",
-                     "total_pages", "total", "total_count", "has_next_page")
+                      "total_pages", "total", "total_count", "has_next_page",
+                     "currentPage", "nextPage", "totalPages", "pageSize", "totalCount",
+                     "total_records", "pages", "cursor", "next_cursor", "has_more")
 
 
 class Blocked(Exception):
@@ -182,20 +186,75 @@ def describe_history_response(response, status):
     return {"upstream_http_status": status, "pagination_headers": headers, "json_structure": shape}
 
 
-def diagnose_wait_history(key):
-    path = "/users/me/orders"
-    query = {**ORDER_FILTERS, "page": 1, "per_page": 100}
+def diagnose_history_page(key, path, filters, page):
+    query = {**filters, "page": page, "per_page": 100}
     request = history_request(key, path, query)
     try:
         try:
-            with build_opener(NoRedirect()).open(request, timeout=8) as response:
+            with build_opener(NoRedirect()).open(request, timeout=4) as response:
                 evidence = describe_history_response(response, response.status)
         except HTTPError as response:
             with response:
                 evidence = describe_history_response(response, response.code)
-    except OSError:
+    except (OSError, HTTPException):
         return {"endpoint": path, "query": query, "transport_error": "upstream response unavailable"}
     return {"endpoint": path, "query": query, **evidence}
+
+
+def diagnose_history_series(key, path, filters):
+    first = diagnose_history_page(key, path, filters, 1)
+    pages = [first]
+    if first.get("upstream_http_status") == 200:
+        headers = first["pagination_headers"]
+        shape = first["json_structure"]
+        terminal_header = (headers.get("x-page") == [1] and headers.get("x-total-pages") == [1]
+                           and headers.get("x-next-page") in (None, ["blank"]))
+        # Sample numeric page 2 even when a nonempty first page has ambiguous metadata.
+        # This is evidence collection only. It neither follows opaque cursors nor validates completeness.
+        if headers.get("x-next-page") == [2] or (
+            not terminal_header and (shape.get("data_item_count", 0)
+                                     or any(isinstance(total, int) and total > 1
+                                            for total in headers.get("x-total-pages", [])))
+        ):
+            pages.append(diagnose_history_page(key, path, filters, 2))
+    return pages
+
+
+def diagnostic_balance_snapshot(key):
+    try:
+        return fetch_balances(key), "ok"
+    except WalletError as error:
+        code = str(error)
+        allowed = {"invalid_credentials", "exchange_forbidden", "rate_limited",
+                   "exchange_unavailable", "exchange_timeout", "invalid_response"}
+        return None, code if code in allowed else "exchange_unavailable"
+
+
+def diagnose_exchange_history(key):
+    before, before_status = diagnostic_balance_snapshot(key)
+    sources = [(state, "/users/me/orders", {**ORDER_FILTERS, "state": state})
+               for state in ORDER_SCAN_STATES]
+    sources.append(("trades", "/users/me/trades", {}))
+
+    # Four workers and at most two page probes per source leave room for the
+    # wallet snapshots within the deployed function's execution budget.
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        pending = {name: executor.submit(diagnose_history_series, key, path, filters)
+                   for name, path, filters in sources}
+        histories = {name: task.result() for name, task in pending.items()}
+
+    after, after_status = diagnostic_balance_snapshot(key)
+    return {
+        "order_history": {state: histories[state] for state in ORDER_SCAN_STATES},
+        "trade_history": histories["trades"],
+        "wallet_checks": {
+            "before": before_status, "after": after_status,
+            "stable": (all(Decimal(before[name]) == Decimal(after[name]) for name in before)
+                       if before is not None and after is not None else None),
+            "unlocked_after": (not Decimal(after["ngn_locked"]) and not Decimal(after["btc_locked"])
+                               if after is not None else None),
+        },
+    }
 
 
 def history(key, path, filters):
