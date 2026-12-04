@@ -29,7 +29,7 @@ def readiness_router(auth, engine, settings, market, clock):
 
     def latest(session, user_id):
         return session.scalar(select(LiveReadinessEvent).where(
-            LiveReadinessEvent.user_id == user_id, LiveReadinessEvent.event_key.not_in((STOP, "live-order-error", "live-schedule-check", "live-order-recovery", "live-market-sync", "live-incident-20261204-0213", "slot1-admin-close-20261204", "slot1-activation-override")),
+            LiveReadinessEvent.user_id == user_id, LiveReadinessEvent.event_key.not_like("lr-%"), LiveReadinessEvent.event_key.not_in((STOP, "live-order-error", "live-schedule-check", "live-order-recovery", "live-market-sync", "live-incident-20261204-0213", "slot1-admin-close-20261204", "slot1-activation-override")),
         ).order_by(LiveReadinessEvent.created_at.desc(), LiveReadinessEvent.event_key).limit(1))
 
     def display(event, stop):

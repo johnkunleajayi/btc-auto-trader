@@ -79,3 +79,4 @@ class LiveExecution(Base):
     quantity: Mapped[Decimal] = mapped_column(AMOUNT)
     gross: Mapped[Decimal] = mapped_column(AMOUNT)
     fee: Mapped[Decimal] = mapped_column(AMOUNT)
+    fee_currency: Mapped[str] = mapped_column(String(3), server_default="NGN")

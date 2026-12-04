@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener
 
+from .exact_amount import exact_scale
 from .exchange import BASE_URL
 from .quidax_wallet import NoRedirect
 
@@ -38,7 +39,7 @@ def amount(raw, unit):
     if not isinstance(raw, dict) or raw.get("unit") != unit or type(raw.get("amount")) not in (str, int, Decimal):
         raise ValueError
     value = Decimal(str(raw["amount"]))
-    if not value.is_finite() or not 0 <= value < Decimal("1e18") or value.as_tuple().exponent < -18:
+    if not value.is_finite() or not 0 <= value < Decimal("1e18") or not exact_scale(value, 18):
         raise ValueError
     return value
 
@@ -49,6 +50,15 @@ class Fill:
     quantity: Decimal
     gross: Decimal
     fee: Decimal
+    fee_currency: str = "NGN"
+
+    def btc_movement(self, side):
+        sign = -1 if side == "buy" else 1
+        return self.quantity + (sign * self.fee if self.fee_currency == "BTC" else 0)
+
+    def ngn_movement(self, side):
+        sign = 1 if side == "buy" else -1
+        return self.gross + (sign * self.fee if self.fee_currency == "NGN" else 0)
 
 
 @dataclass(frozen=True)
@@ -59,6 +69,38 @@ class OpenOrder:
 
 class WireNumber(str):
     """A JSON number token kept verbatim for the read-only diagnostic."""
+
+
+def verified_fill_fee(row, side, quantity, gross):
+    # Only movement amounts explicitly attributed to this fill can prove a fee.
+    # Account snapshots and the published fee rate are not settlement evidence.
+    credit_unit, debit_unit = ("BTC", "NGN") if side == "buy" else ("NGN", "BTC")
+    credited = amount(row["credited"], credit_unit) if row.get("credited") is not None else None
+    debited = amount(row["debited"], debit_unit) if row.get("debited") is not None else None
+    reported = row.get("fee")
+    if reported is not None:
+        unit = reported["unit"]
+        if unit not in ("BTC", "NGN"):
+            raise ValueError
+        fee = amount(reported, unit)
+    elif credited is not None and debited is not None:
+        credit_delta = (quantity if side == "buy" else gross) - credited
+        debit_delta = debited - (gross if side == "buy" else quantity)
+        if min(credit_delta, debit_delta) < 0 or credit_delta and debit_delta:
+            raise ValueError
+        fee, unit = (credit_delta, credit_unit) if credit_delta else (debit_delta, debit_unit)
+    else:
+        raise ValueError
+    # An explicit BTC amount alone does not establish whether this position paid it.
+    if unit == "BTC" and fee and (credited if side == "buy" else debited) is None:
+        raise ValueError
+    fill = Fill("", quantity, gross, fee, unit)
+    btc, ngn = fill.btc_movement(side), fill.ngn_movement(side)
+    if (btc <= 0 or ngn < 0
+            or credited is not None and credited != (btc if side == "buy" else ngn)
+            or debited is not None and debited != (ngn if side == "buy" else btc)):
+        raise ValueError
+    return fee, unit
 
 
 class QuidaxOrders:
@@ -204,6 +246,8 @@ class QuidaxOrders:
 
             category, field = "fill_evidence_incomplete", "trades"
             rows = data.get(field, []) if not executed else data[field]
+            if rows is None and executed == 0:
+                rows = []
             if not isinstance(rows, list):
                 raise ValueError
             field = "trades_count"
@@ -247,12 +291,12 @@ class QuidaxOrders:
                     gross = amount(row["total"], "NGN")
                     if gross != quantity * price:
                         raise ValueError
-                    category, field = "fee_unverified", "trades.fee"
-                    fee = amount(row["fee"], "NGN")
-                    fills.append(Fill(fill_id, quantity, gross, fee))
+                    fills.append((fill_id, quantity, gross, row))
                 category, field = "fill_totals_mismatch", "executed_volume"
-                if sum(fill.quantity for fill in fills) != executed:
+                if sum(fill[1] for fill in fills) != executed:
                     raise ValueError
-            return fills
+                category, field = "fee_unverified", "trades.fee"
+                return [Fill(fill_id, quantity, gross, *verified_fill_fee(row, order.side, quantity, gross))
+                        for fill_id, quantity, gross, row in fills]
         except (AttributeError, KeyError, TypeError, ValueError, DecimalException, UncertainOrder):
             raise UncertainOrder(category=category, field=field) from None

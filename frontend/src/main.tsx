@@ -18,6 +18,7 @@ type Position = PositionTargets & {
   quantity_btc: string
   entry_ngn: string | null
   cost_ngn: string
+  entry_fees?: Record<string, string> | null
   state: string
 }
 
@@ -28,6 +29,7 @@ type Trade = {
   entry_ngn: string | null
   exit_ngn: string
   fees_ngn: string | null
+  fees_btc?: string | null
   exit_spread_ngn: string | null
   profit_ngn: string
   closed_at: string
@@ -199,7 +201,7 @@ function DashboardNavigation() {
   )
 }
 
-function PositionCard({ slot, position, available, csrf, onSaved, targetUrl, pending }: {
+function PositionCard({ slot, position, available, csrf, onSaved, targetUrl, pending, executionVerified }: {
   slot: number
   position?: Position
   available: boolean
@@ -207,6 +209,7 @@ function PositionCard({ slot, position, available, csrf, onSaved, targetUrl, pen
   onSaved: (targets: PositionTargets) => void
   targetUrl?: string
   pending?: boolean
+  executionVerified?: boolean
 }) {
   const [expanded, setExpanded] = useState(false)
   const panelId = 'position-details-' + slot
@@ -215,13 +218,15 @@ function PositionCard({ slot, position, available, csrf, onSaved, targetUrl, pen
       <div className="position-heading">
         <h3>Position {slot}</h3>
         <span className={'pill ' + (position?.state === 'open' ? 'open' : '')}>
-          {pending ? 'Order pending' : position?.state ?? (available ? 'Available' : 'Unavailable')}
+          {pending ? (executionVerified ? 'Executed · fees pending' : 'Order pending') : position?.state ?? (available ? 'Available' : 'Unavailable')}
         </span>
       </div>
       {position && <>
         <p className="position-quantity">{position.quantity_btc} BTC</p>
         <dl className="position-values">
           <div><dt>Entry price</dt><dd>{money(position.entry_ngn)}</dd></div>
+          {position.entry_fees && Object.keys(position.entry_fees).length > 0 && <div><dt>Original entry fees</dt>
+            <dd>{Object.entries(position.entry_fees).map(([asset, value]) => asset === 'NGN' ? money(value) : value + ' ' + asset).join(' + ')}</dd></div>}
           <div><dt>Effective automatic sell target</dt><dd>{money(position.effective_target_ngn)}</dd></div>
         </dl>
         <span className="target-kind">{position.custom_target_ngn === null ? 'Original target' : 'Custom target'}</span>
@@ -414,7 +419,7 @@ function App() {
   const livePositions = liveStatus?.positions.map(row => ({
     id: row.opening_order_id ?? 'unavailable-' + row.slot,
     slot: row.slot, quantity_btc: row.quantity, cost_ngn: row.cost, state: row.opening_order_id ? 'open' : 'Open',
-    entry_ngn: row.average_entry_ngn ?? null, original_target_ngn: row.original_target_ngn ?? null,
+    entry_ngn: row.average_entry_ngn ?? null, entry_fees: row.entry_fees, original_target_ngn: row.original_target_ngn ?? null,
     custom_target_ngn: row.custom_target_ngn ?? null, effective_target_ngn: row.effective_target_ngn ?? null,
   }))
   const dashboard = live && status ? {
@@ -579,6 +584,7 @@ function App() {
                   const position = positions?.find(item => item.slot === index + 1)
                   return <PositionCard key={position ? 'position-' + position.id : 'slot-' + index}
                     slot={index + 1} position={position} available={!!positions} csrf={dashboard.csrf_token}
+                    executionVerified={live && liveStatus?.orders.some(order => order.slot === index + 1 && order.execution_verified)}
                     pending={live && liveStatus?.orders.some(order => order.slot === index + 1 && ['claimed', 'submitted', 'unknown'].includes(order.state))}
                     targetUrl={live && position ? '/api/exchange/live/positions/' + position.slot + '/sell-target?opening_id=' + encodeURIComponent(position.id) : undefined}
                     onSaved={targets => live ? void refreshLive().catch(() => setActionError(true)) : setStatus(current => current && {
@@ -611,7 +617,7 @@ function App() {
                 <thead><tr>{['Closed', 'Slot', 'BTC', 'Entry', 'Exit', 'Fees', 'Exit spread', 'Net profit'].map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
                 <tbody>{trades.map(trade => <tr key={trade.id}>
                   <td>{dates.format(new Date(trade.closed_at))}</td><td>{trade.slot}</td><td>{trade.quantity_btc}</td>
-                  <td>{money(trade.entry_ngn)}</td><td>{money(trade.exit_ngn)}</td><td>{money(trade.fees_ngn)}</td>
+                  <td>{money(trade.entry_ngn)}</td><td>{money(trade.exit_ngn)}</td><td>{[trade.fees_ngn == null ? '' : money(trade.fees_ngn), trade.fees_btc ? trade.fees_btc + ' BTC' : ''].filter(Boolean).join(' + ') || '—'}</td>
                   <td>{money(trade.exit_spread_ngn)}</td><td className={'font-semibold ' + profitClass(trade.profit_ngn)}>{money(trade.profit_ngn)}</td>
                 </tr>)}</tbody>
               </table>

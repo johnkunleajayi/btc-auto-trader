@@ -5,6 +5,7 @@ from decimal import Decimal, DecimalException, ROUND_CEILING, localcontext
 from http.client import HTTPException
 from urllib.request import Request, build_opener
 
+from .exact_amount import exact_scale
 from .config import POSITION_LIMIT
 from .exchange import BASE_URL, MarketDataError
 from .quidax_wallet import NoRedirect
@@ -49,7 +50,7 @@ def parse_rules(payload):
             raise ValueError
         minimum = Decimal(str(fields["minimum_order_size"]))
         if (not minimum.is_finite() or not 0 < minimum < Decimal("1e12")
-                or minimum.as_tuple().exponent < -18):
+                or not exact_scale(minimum, 18)):
             raise ValueError
         return TradingRules(*precision, minimum, market["is_visible"])
     except (KeyError, TypeError, ValueError, AttributeError, DecimalException):

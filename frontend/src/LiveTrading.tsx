@@ -28,11 +28,11 @@ export type LiveStatus = {
     mid_ngn: string; bid_ngn: string; ask_ngn: string; spread_ngn: string } | null
   strategy?: { pullback_percent: string; recovery_percent: string; net_target_percent: string }
   trades?: { id: string; slot: number; quantity_btc: string; entry_ngn: string | null; exit_ngn: string;
-    fees_ngn: string | null; exit_spread_ngn: string | null; profit_ngn: string; closed_at: string }[]
-  positions: { opening_order_id?: string | null; custom_target_ngn?: string | null;
+    fees_ngn: string | null; fees_btc?: string | null; exit_spread_ngn: string | null; profit_ngn: string; closed_at: string }[]
+  positions: { opening_order_id?: string | null; entry_fees?: Record<string, string> | null; custom_target_ngn?: string | null;
     original_target_ngn?: string | null; effective_target_ngn?: string | null; slot: number; quantity: string; cost: string; average_entry_ngn?: string | null;
     indicative_sell_target_ngn?: string | null }[]
-  orders: { id: string; exchange_id: string | null; slot: number; side: string; state: string;
+  orders: { id: string; exchange_id: string | null; slot: number; side: string; state: string; execution_verified?: boolean;
     quantity: string; limit_price: string; created_at?: string; warning: string | null; realized_profit: string | null }[]
 }
 

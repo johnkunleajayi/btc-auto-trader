@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
 from fastapi import APIRouter, HTTPException, Request
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -31,7 +31,7 @@ ORDER_READ_ERRORS = {
     "forbidden": "Quidax denied order reads (403). Check the key scope and IP policy.",
     "rate_limited": "Quidax rate-limited the order check. Try again later.",
     "not_found": "Quidax did not find the order for this account.",
-    "fee_unverified": "Quidax did not provide a verifiable NGN fee for every fill.",
+    "fee_unverified": "Quidax did not provide attributable fee and asset-movement evidence for every fill.",
 }
 LIVE_ORDER_ERROR = "live-order-error"
 LIVE_RECOVERY_EVENT = "live-order-recovery"
@@ -68,6 +68,10 @@ def unresolved_slot1_exposure(session, user_id):
     return slot1_activation_status(session, user_id) in ("blocked", "acknowledgement_required")
 
 
+def recovery_key(order):
+    return "lr-" + order.id.replace("-", "")
+
+
 def pending_orders(user_id):
     return select(LiveOrder).where(LiveOrder.user_id == user_id, LiveOrder.state.in_(PENDING))
 
@@ -80,7 +84,7 @@ def reserve_fee(notional, fee_rate, quote_step):
     return (notional * fee_rate).quantize(quote_step, rounding=ROUND_CEILING)
 
 
-def plan_order(positions, rules, book, balances, capital, fee_rate, settings, signal, max_spread_percent, *, selling=True):
+def plan_order(positions, rules, book, balances, capital, fee_rate, settings, signal, max_spread_percent, *, selling=True, excluded_slots=()):
     btc_step = Decimal(1).scaleb(-rules.base_precision)
     quote_step = Decimal(1).scaleb(-rules.quote_precision)
     price_step = Decimal(1).scaleb(-rules.price_precision)
@@ -90,14 +94,20 @@ def plan_order(positions, rules, book, balances, capital, fee_rate, settings, si
         return None
     available_btc = Decimal(balances["btc_available"])
     for position in positions if selling else ():
-        quantity = position.quantity.quantize(btc_step, rounding=ROUND_DOWN)
-        if quantity != position.quantity or not 0 < quantity <= available_btc:
+        if position.slot in excluded_slots:
             continue
-        required = minimum_net_proceeds(position.cost, position.net_target_percent)
+        # Allow for a BTC fee in addition to the order quantity, without spending dust.
+        quantity = (min(position.quantity, available_btc) / (1 + fee_rate)).quantize(btc_step, rounding=ROUND_DOWN)
+        if quantity <= 0:
+            continue
+        cost = position.cost * quantity / position.quantity
+        required = minimum_net_proceeds(cost, position.net_target_percent)
+        required_if_btc_fee = minimum_net_proceeds(cost * (1 + fee_rate), position.net_target_percent)
         depth = Decimal(0)
         for price, available in book.bids:
             gross = price * quantity
             if (gross < rules.minimum_order_ngn or gross - reserve_fee(gross, fee_rate, quote_step) < required
+                    or gross < required_if_btc_fee
                     or price != price.quantize(price_step)
                     or (getattr(position, "custom_sell_target_ngn", None) and price < position.custom_sell_target_ngn)):
                 break
@@ -167,7 +177,11 @@ class LiveTrader:
     def needs_schedule_retry(self, slot):
         with Session(self.engine) as session:
             state = session.get(LiveAccount, OWNER_ID)
-            if not state or not state.enabled or state.stopped or state.last_slot >= slot:
+            if not state:
+                return False
+            if (not state.enabled or state.stopped or state.last_slot >= slot) and not session.scalar(
+                select(LiveOrder.id).where(LiveOrder.user_id == OWNER_ID, LiveOrder.state.in_(PENDING)).limit(1)
+            ):
                 return False
             event = session.get(LiveReadinessEvent, (OWNER_ID, LIVE_SCHEDULE_EVENT))
             return (event is None or (event.rules or {}).get("slot", 0) < slot
@@ -214,13 +228,23 @@ class LiveTrader:
             state = session.get(LiveAccount, OWNER_ID)
             if state is None:
                 return "disabled"
-            order = session.scalar(pending_orders(OWNER_ID).order_by(LiveOrder.created_at).limit(1))
+            pending = session.scalars(pending_orders(OWNER_ID).order_by(
+                (LiveOrder.side == "sell").desc(), LiveOrder.created_at,
+            )).all()
             account = session.get(ExchangeAccount, OWNER_ID)
-            if order:
+            if pending:
+                order = pending[0]
                 result = self.reconcile(session, state, order, self.credential(account))
                 if order.state == "settled":
                     state.last_slot = max(state.last_slot, schedule_slot)
-                return result
+                    return result
+                previous = session.get(LiveReadinessEvent, (OWNER_ID, recovery_key(order)))
+                progress = (previous.rules or {}) if previous else {}
+                # A terminal, authenticated buy awaiting fees cannot sell BTC or
+                # execute again. Only other slots may sell while it is pending.
+                if (len(pending) != 1 or order.side != "buy" or not order.exchange_id
+                        or progress.get("error_category") != "fee_unverified"):
+                    return result
             if not state.enabled or state.stopped or unresolved_slot1_exposure(session, OWNER_ID):
                 return "disabled"
             if schedule_slot <= state.last_slot:
@@ -244,7 +268,7 @@ class LiveTrader:
             if strategy is None:
                 return "strategy_unavailable"
             buying_decision = entry_decision(state.samples, strategy, state.buying, book, fee_rate)
-            signal = buying_decision == "eligible"
+            signal = not pending and buying_decision == "eligible"
             positions = list(session.scalars(select(LivePosition).where(
                 LivePosition.user_id == OWNER_ID,
             ).order_by(LivePosition.slot)))
@@ -263,7 +287,8 @@ class LiveTrader:
             sync.rules = {"ngn_available": balances["ngn_available"]}
             if not self.fresh(book):
                 return "unsuitable_quote"
-            plan = plan_order(positions, rules, book, balances, account.live_capital_ngn, fee_rate, strategy, signal, self.settings.max_spread_percent, selling=state.selling)
+            plan = plan_order(positions, rules, book, balances, account.live_capital_ngn, fee_rate, strategy, signal, self.settings.max_spread_percent, selling=state.selling,
+                              excluded_slots={order.slot for order in pending})
             if not plan:
                 return "no_order"
             slot, side, quantity, price, reserve, target = plan
@@ -328,10 +353,13 @@ class LiveTrader:
 
     def reconcile(self, session, state, order, key):
         now = self.clock()
-        recovery = session.get(LiveReadinessEvent, (order.user_id, LIVE_RECOVERY_EVENT))
+        event_key = recovery_key(order)
+        recovery = session.get(LiveReadinessEvent, (order.user_id, event_key))
         if recovery is None:
-            recovery = LiveReadinessEvent(user_id=order.user_id, event_key=LIVE_RECOVERY_EVENT,
-                                          created_at=now, outcome="checking", rules={})
+            legacy = session.get(LiveReadinessEvent, (order.user_id, LIVE_RECOVERY_EVENT))
+            previous = (legacy.rules or {}) if legacy else {}
+            recovery = LiveReadinessEvent(user_id=order.user_id, event_key=event_key, created_at=now,
+                                          outcome="checking", rules=previous if previous.get("order_id") == order.id else {})
             session.add(recovery)
         progress = dict(recovery.rules or {})
         if progress.get("order_id") != order.id:
@@ -396,7 +424,7 @@ class LiveTrader:
         except UncertainOrder as error:
             order.state = "unknown"
             code = "fee_unverified" if error.category == "fee_unverified" else "reconciliation_blocked"
-            if error.category in {"unauthorized", "forbidden", "fee_unverified"}:
+            if error.category in {"unauthorized", "forbidden"} or (order.side == "sell" and code == "fee_unverified"):
                 state.stopped = True
             return defer(error, code)
         checkpoint("reconciled", attempts=0, retry_at=0, executed_quantity=str(sum(fill.quantity for fill in fills)))
@@ -408,15 +436,15 @@ class LiveTrader:
         return "reconciled"
 
     def settle(self, session, order, fills):
-        executions = {fill.exchange_trade_id: (fill.quantity, fill.gross, fill.fee)
+        executions = {fill.exchange_trade_id: (fill.quantity, fill.gross, fill.fee, fill.fee_currency)
                       for fill in session.scalars(select(LiveExecution).where(LiveExecution.order_id == order.id))}
-        incoming = {fill.id: (fill.quantity, fill.gross, fill.fee) for fill in fills}
+        incoming = {fill.id: (fill.quantity, fill.gross, fill.fee, fill.fee_currency) for fill in fills}
         if len(incoming) != len(fills):
             raise UncertainOrder(category="duplicate_fill", field="trades.id")
         if order.state == "settled":
             if executions != incoming:
                 raise UncertainOrder(category="settlement_conflict", field="trades")
-            return order.side == "buy" and sum(fill.gross + fill.fee for fill in fills) > order.reserve
+            return order.side == "buy" and sum(fill.ngn_movement(order.side) for fill in fills) > order.reserve
         if executions or order.state not in PENDING:
             raise UncertainOrder(category="settlement_conflict", field="trades")
         if incoming and session.scalar(
@@ -426,24 +454,23 @@ class LiveTrader:
             ).limit(1)
         ) is not None:
             raise UncertainOrder(category="duplicate_fill", field="trades.id")
-        quantity = sum(fill.quantity for fill in fills)
-        gross = sum(fill.gross for fill in fills)
-        fee = sum(fill.fee for fill in fills)
+        quantity = sum(fill.btc_movement(order.side) for fill in fills)
+        ngn = sum(fill.ngn_movement(order.side) for fill in fills)
         position = session.get(LivePosition, (order.user_id, order.slot))
         if quantity:
             if order.side == "buy":
                 if position is not None:
                     raise UncertainOrder(category="position_conflict", field="position")
                 session.add(LivePosition(user_id=order.user_id, slot=order.slot,
-                                         quantity=quantity, cost=gross + fee,
+                                         quantity=quantity, cost=ngn,
                                          net_target_percent=order.net_target_percent))
-            elif position is None or quantity > position.quantity or fee > gross:
+            elif position is None or quantity > position.quantity or ngn < 0:
                 raise UncertainOrder(category="position_conflict", field="position")
             else:
                 cost = position.cost if quantity == position.quantity else (
                     position.cost * quantity / position.quantity
                 ).quantize(LEDGER_STEP, rounding=ROUND_CEILING)
-                order.realized_profit = gross - fee - cost
+                order.realized_profit = ngn - cost
                 if quantity == position.quantity:
                     session.delete(position)
                 else:
@@ -451,18 +478,18 @@ class LiveTrader:
                     position.cost -= cost
         for fill in fills:
             session.add(LiveExecution(order_id=order.id, exchange_trade_id=fill.id,
-                                      quantity=fill.quantity, gross=fill.gross, fee=fill.fee))
+                                      quantity=fill.quantity, gross=fill.gross, fee=fill.fee, fee_currency=fill.fee_currency))
         order.state, order.settled_at = "settled", self.clock()
         # An already executed fill remains part of the ledger even if it violated
         # the proposed reserve. Pause the engine after accounting for it.
-        return order.side == "buy" and gross + fee > order.reserve
+        return order.side == "buy" and ngn > order.reserve
 
 
 def utc_string(value):
     return (value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)).isoformat()
 
 
-def live_position_summary(position, estimated_fee, entry_price, opening_id=None):
+def live_position_summary(position, estimated_fee, entry_price, opening_id=None, entry_fees=None):
     with localcontext() as context:
         context.prec = 64
         target = (minimum_net_proceeds(position.cost, position.net_target_percent)
@@ -472,7 +499,7 @@ def live_position_summary(position, estimated_fee, entry_price, opening_id=None)
         custom = position.custom_sell_target_ngn
         return {
             "slot": position.slot, "quantity": str(position.quantity), "cost": format(position.cost, ".2f"),
-            "opening_order_id": opening_id,
+            "opening_order_id": opening_id, "entry_fees": entry_fees,
             "average_entry_ngn": format(entry_price, ".2f") if entry_price is not None else None,
             "indicative_sell_target_ngn": str(target) if target is not None else None,
             "original_target_ngn": str(target) if target is not None else None,
@@ -492,13 +519,15 @@ def opening_buy(user_id, slot):
 
 def fill_totals(session, order_id):
     return session.execute(select(func.sum(LiveExecution.quantity), func.sum(LiveExecution.gross),
-                                  func.sum(LiveExecution.fee)).where(LiveExecution.order_id == order_id)).one()
+                                  func.sum(case((LiveExecution.fee_currency == "NGN", LiveExecution.fee), else_=0)),
+                                  func.sum(case((LiveExecution.fee_currency == "BTC", LiveExecution.fee), else_=0))
+                                  ).where(LiveExecution.order_id == order_id)).one()
 
 
 def closed_trade(session, row):
     if row.side != "sell" or row.realized_profit is None:
         return None
-    qty, gross, sell_fee = fill_totals(session, row.id)
+    qty, gross, sell_fee, sell_btc_fee = fill_totals(session, row.id)
     if not qty:
         return None
     prior = session.scalar(opening_buy(row.user_id, row.slot).where(
@@ -506,13 +535,16 @@ def closed_trade(session, row):
     ).order_by(LiveOrder.created_at.desc()).limit(1))
     with localcontext() as context:
         context.prec = 64
-        entry = fees = None
+        entry = fees = btc_fees = None
         if prior:
-            buy_qty, buy_gross, buy_fee = fill_totals(session, prior.id)
-            if buy_qty:
+            buy_qty, buy_gross, buy_fee, buy_btc_fee = fill_totals(session, prior.id)
+            if buy_qty and buy_qty > buy_btc_fee:
                 entry = buy_gross / buy_qty
-                fees = sell_fee + buy_fee * qty / buy_qty
+                share = (qty + sell_btc_fee) / (buy_qty - buy_btc_fee)
+                fees = sell_fee + buy_fee * share
+                btc_fees = sell_btc_fee + buy_btc_fee * share
         return {"id": row.id, "slot": row.slot, "quantity_btc": str(qty),
+                "fees_btc": format(btc_fees, ".18f").rstrip("0").rstrip(".") if btc_fees else None,
                 "entry_ngn": format(entry, ".2f") if entry is not None else None,
                 "exit_ngn": format(gross / qty, ".2f"),
                 "fees_ngn": format(fees, ".2f") if fees is not None else None,
@@ -573,13 +605,18 @@ def live_router(auth, trader):
                 incident_status = slot1_activation_status(session, user_id)
                 blockers = trader.activation_blockers(session, user_id, account, incident_status)
                 event = session.get(LiveReadinessEvent, (user_id, LIVE_ORDER_ERROR))
-                recovery = session.get(LiveReadinessEvent, (user_id, LIVE_RECOVERY_EVENT))
+                recovery = None
                 closed_incident = session.get(LiveReadinessEvent, (user_id, ADMIN_EVENT))
                 if closed_incident and event and (event.rules or {}).get("order_id") == INCIDENT_CLAIM_ID:
                     event = None
                 sync = session.get(LiveReadinessEvent, (user_id, LIVE_MARKET_SYNC))
                 pending = session.scalar(pending_orders(user_id).limit(1))
-                reserved = pending.reserve if pending else Decimal(0)
+                if pending:
+                    recovery = (session.get(LiveReadinessEvent, (user_id, recovery_key(pending)))
+                                or session.get(LiveReadinessEvent, (user_id, LIVE_RECOVERY_EVENT)))
+                reserved = session.scalar(select(func.coalesce(func.sum(LiveOrder.reserve), 0)).where(
+                    LiveOrder.user_id == user_id, LiveOrder.state.in_(PENDING),
+                ))
                 quantity, committed = session.execute(
                     select(func.coalesce(func.sum(LivePosition.quantity), 0),
                            func.coalesce(func.sum(LivePosition.cost), 0)).where(LivePosition.user_id == user_id)
@@ -596,9 +633,12 @@ def live_router(auth, trader):
                         opening = session.scalar(opening_buy(user_id, position.slot)
                                                  .order_by(LiveOrder.created_at.desc()).limit(1))
                         if opening:
-                            filled, gross, _fee = fill_totals(session, opening.id)
+                            filled, gross, fee_ngn, fee_btc = fill_totals(session, opening.id)
                             if filled:
-                                entries[position.slot] = (gross / filled, opening.id)
+                                entries[position.slot] = (gross / filled, opening.id, {
+                                    unit: format(fee, "f").rstrip("0").rstrip(".") if fee.as_tuple().exponent < 0 else format(fee, "f")
+                                    for unit, fee in (("NGN", fee_ngn), ("BTC", fee_btc)) if fee
+                                })
                 strategy = session.get(TradingSettings, user_id)
                 last_price = (schedule.rules or {}).get("quote") if schedule else None
                 if last_price:
@@ -647,7 +687,7 @@ def live_router(auth, trader):
                     } if schedule else None,
                     "last_live_schedule_slot": datetime.fromtimestamp(state.last_slot, UTC).isoformat()
                                                if state and state.last_slot else None,
-                    "positions": [live_position_summary(row, estimated_fee, *entries.get(row.slot, (None, None))) for row in positions],
+                    "positions": [live_position_summary(row, estimated_fee, *entries.get(row.slot, (None, None, None))) for row in positions],
                     "trades": trades,
                     "quote": last_price,
                     "controls": {"buying": bool(state and state.buying), "selling": bool(state and state.selling)},
@@ -658,6 +698,9 @@ def live_router(auth, trader):
                     "cash_ngn": str(cash) if account and account.status == "verified" and cash is not None else None,
                     "orders": [{"id": row.id, "exchange_id": row.exchange_id, "slot": row.slot,
                                 "side": row.side, "state": row.state, "quantity": str(row.quantity),
+                                "execution_verified": bool(row.state in PENDING and recovery and recovery.rules
+                                                           and recovery.rules.get("order_id") == row.id
+                                                           and recovery.rules.get("error_category") == "fee_unverified"),
                                 "limit_price": str(row.limit_price),
                                 "created_at": row.created_at.isoformat(),
                                 "settled_at": row.settled_at.isoformat() if row.settled_at else None,

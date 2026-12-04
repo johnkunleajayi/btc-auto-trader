@@ -172,11 +172,9 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
         try:
             result = ledger.scheduled_tick(slot, scheduled_book)
         except SQLAlchemyError:
-            record_schedule(slot, "database_unavailable", "paper_failed")
-            raise HTTPException(503, "Paper database unavailable") from None
+            result = "database_unavailable"
         except Exception:
-            record_schedule(slot, "evaluation_failed", "paper_failed")
-            raise HTTPException(500, "Paper evaluation failed") from None
+            result = "evaluation_failed"
         live_result = None
         retry_live = False
         if result == "duplicate_or_old":
@@ -191,12 +189,15 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
                 raise HTTPException(503, "Could not inspect the live scheduler retry checkpoint") from None
         if retry_live or result not in {"duplicate_or_old", "expired"}:
             try:
-                live_result = live_trader.cycle(slot, book)
+                live_result = live_trader.cycle(slot, None if result in {"database_unavailable", "evaluation_failed"} else book)
             except SQLAlchemyError:
                 live_result = "database_unavailable"
             except Exception:
                 live_result = "evaluation_failed"
             record_schedule(slot, result, live_result, book, observed_at)
+        if result in {"database_unavailable", "evaluation_failed"}:
+            raise HTTPException(503 if result == "database_unavailable" else 500,
+                                {"paper": result, "live": live_result})
         if result == "market_unavailable":
             raise HTTPException(503, "Fresh Quidax depth unavailable")
         if live_result in {"database_unavailable", "evaluation_failed"}:

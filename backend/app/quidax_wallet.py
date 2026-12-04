@@ -4,6 +4,7 @@ from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .exact_amount import exact_scale
 from .exchange import BASE_URL
 
 
@@ -46,7 +47,7 @@ def fetch_balances(key: str) -> dict:
                 if type(raw) not in (str, int, Decimal):
                     raise ValueError
                 amount = Decimal(raw)
-                if not amount.is_finite() or not 0 <= amount < Decimal("1e18") or amount.as_tuple().exponent < -18:
+                if not amount.is_finite() or not 0 <= amount < Decimal("1e18") or not exact_scale(amount, 18):
                     raise ValueError
                 balances[f"{currency}_{name}"] = format(amount, "f")
         except (KeyError, TypeError, ValueError, DecimalException):
