@@ -115,10 +115,22 @@ def history_request(key, path, query):
 def read_page(key, path, query):
     try:
         with build_opener(NoRedirect()).open(history_request(key, path, query), timeout=8) as response:
-            body = json.loads(response.read(PAGE_BYTES), parse_float=Decimal)
+            raw = response.read(PAGE_BYTES + 1)
+            if len(raw) > PAGE_BYTES:
+                raise ValueError
+            body = json.loads(raw, parse_float=Decimal)
             if body["status"] != "success" or not isinstance(body["data"], list):
                 raise ValueError
-            return body["data"], response.headers
+            rows = body["data"]
+            verified_empty_orders = (
+                path == "/users/me/orders" and query["page"] == 1
+                and response.status == 200 and not rows
+                and body.keys() <= {"status", "message", "data"}
+                and isinstance(body.get("message", ""), str)
+                and not any(name.lower() in PAGINATION_HEADERS or "paginat" in name.lower()
+                            for name in response.headers)
+            )
+            return rows, response.headers, verified_empty_orders
     except HTTPError as error:
         status = error.code
         error.close()
@@ -190,7 +202,11 @@ def history(key, path, filters):
     page = 1
     seen = set()
     for _ in range(PAGE_LIMIT):
-        rows, headers = read_page(key, path, {**filters, "page": page, "per_page": 100})
+        rows, headers, verified_empty_orders = read_page(
+            key, path, {**filters, "page": page, "per_page": 100},
+        )
+        if verified_empty_orders:
+            return
         current = headers.get("x-page")
         next_page = headers.get("x-next-page")
         total = headers.get("x-total-pages")
