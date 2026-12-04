@@ -125,20 +125,32 @@ def history(key, path, filters):
     seen = set()
     for _ in range(PAGE_LIMIT):
         rows, headers = read_page(key, path, {**filters, "page": page, "per_page": 100})
-        require(headers.get("x-page") == str(page), "Quidax did not verify the requested history page.")
-        for row in rows:
-            require(isinstance(row, dict) and isinstance(row.get("id"), str)
-                    and row["id"] not in seen, "Quidax history repeated a record or returned an unsupported format.")
-            seen.add(row["id"])
-            yield row
+        current = headers.get("x-page")
         next_page = headers.get("x-next-page")
         total = headers.get("x-total-pages")
+        label = "order history (" + filters["state"] + ")" if path.endswith("/orders") else "trade history"
+        location = f"Quidax {label}, requested page {page}"
         require(isinstance(total, str) and re.fullmatch(r"[0-9]{1,8}", total),
-                "Quidax did not report complete pagination metadata.")
-        if next_page in (None, ""):
-            require(int(total) <= page, "Quidax history ended before the reported final page.")
+                f"{location}: missing or invalid X-Total-Pages.")
+        pages = int(total)
+        if pages == 0:
+            # An explicitly empty result set has no current page to echo.
+            require(page == 1 and not rows and current in (None, "", "0", "1") and next_page in (None, ""),
+                    f"{location}: inconsistent zero-page response.")
             return
-        require(next_page == str(page + 1) and page < int(total), "Quidax history pagination was inconsistent.")
+        current_issue = "missing or blank" if current in (None, "") else "does not match"
+        require(current == str(page), f"{location}: X-Page {current_issue}.")
+        require(page <= pages and (rows or page == pages == 1),
+                f"{location}: empty or out-of-range numbered page.")
+        require(next_page in (None, "") if page == pages else next_page == str(page + 1),
+                f"{location}: inconsistent X-Next-Page.")
+        for row in rows:
+            require(isinstance(row, dict) and isinstance(row.get("id"), str)
+                    and row["id"] not in seen, f"{location}: repeated record or unsupported format.")
+            seen.add(row["id"])
+            yield row
+        if page == pages:
+            return
         page += 1
     raise Blocked("Quidax history exceeded the bounded page scan.")
 
