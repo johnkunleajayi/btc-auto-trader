@@ -788,7 +788,9 @@ def live_router(auth, trader):
 
     @router.post("/incidents/" + DIAGNOSTIC_CLAIM_ID + "/order-detail", include_in_schema=False)
     def inspect_quidax_order_detail(request: Request):
-        return inspect_recorded_order(trader, auth.require(request, csrf=True))
+        return inspect_recorded_order(
+            trader, auth.require(request, csrf=True), fee_evidence=request.query_params.get("fee_evidence") == "1",
+        )
 
     @router.post("/recover")
     async def recover_order(request: Request):

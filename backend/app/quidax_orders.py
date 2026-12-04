@@ -75,6 +75,9 @@ class QuidaxOrders:
     def read_order_evidence(self, key, exchange_id):
         return self._request(key, f"{ORDERS}/{identifier(exchange_id)}", None, preserve_numbers=True)
 
+    def read_account_trade_evidence(self, key):
+        return self._request(key, BASE_URL + "/users/me/trades", None, preserve_numbers=True)
+
     def _request(self, key, url, data, *, preserve_numbers=False):
         request = Request(url, data=data, headers={
             "Authorization": "Bearer " + key, "Accept": "application/json",

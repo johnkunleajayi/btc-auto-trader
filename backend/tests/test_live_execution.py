@@ -3,6 +3,7 @@ from base64 import b64encode
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -146,6 +147,96 @@ class TradingTests(TestCase):
             self.assertEqual(response.status_code, 409)
             with Session(self.engine) as session:
                 self.assertIsNone(session.get(LiveReadinessEvent, (1, ACTIVATION_OVERRIDE_EVENT)))
+
+    def test_order_fee_evidence_uses_one_bare_get_and_returns_only_the_verified_fill(self):
+        self.configure(False)
+        with Session(self.engine) as session, session.begin():
+            session.add(LiveOrder(
+                id=DIAGNOSTIC_CLAIM_ID, user_id=1, slot=1, side="buy", state="unknown",
+                exchange_id=DIAGNOSTIC_EXCHANGE_ID, schedule_slot=1, quantity=D(".00003"),
+                limit_price=D("80000000"), reserve=D("2500"), net_target_percent=D(".35"),
+                fee_rate=D(".001"), created_at=self.now,
+            ))
+        path = ROOT + "/incidents/" + DIAGNOSTIC_CLAIM_ID + "/order-detail?fee_evidence=1"
+        order = {"id": DIAGNOSTIC_EXCHANGE_ID, "market": {"id": "btcngn"}, "side": "buy",
+                 "status": "done", "trades": [{"id": "49993995"}]}
+        match = {"id": "49993995", "order_id": DIAGNOSTIC_EXCHANGE_ID, "side": "buy",
+                 "fee": {"unit": "BTC", "amount": "0.0000000535400"}, "credited_amount": None,
+                 "debited": {"currency": "NGN", "amount": "3995.192010300000"},
+                 "user": {"email": "PRIVATE-EMAIL"}, "wallet_id": "PRIVATE-WALLET"}
+
+        def envelope(data):
+            return json.dumps({"status": "success", "data": data}).encode()
+
+        with self.client() as client, patch("app.quidax_orders.build_opener") as opener:
+            self.assertEqual(client.post(path).status_code, 401)
+            self.login(client, email="trader@example.test")
+            self.assertEqual(client.post(path).status_code, 401)
+            self.login(client)
+            self.assertEqual(client.post(path).status_code, 403)
+            opener.assert_not_called()
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            transport = opener.return_value.open
+            upstream = transport.return_value.__enter__.return_value
+            statements = []
+
+            def record_sql(_conn, _cursor, statement, _parameters, _context, _many):
+                statements.append(statement.lstrip().split()[0].upper())
+
+            event.listen(self.engine, "before_cursor_execute", record_sql)
+            try:
+                upstream.read.side_effect = [envelope(order), envelope([{"id": "UNRELATED"}, match])]
+                with patch.object(LiveTrader, "reconcile") as reconcile, patch.object(LiveTrader, "settle") as settle:
+                    response = client.post(path + "&trade_id=UNRELATED", headers=headers)
+                    reconcile.assert_not_called()
+                    settle.assert_not_called()
+            finally:
+                event.remove(self.engine, "before_cursor_execute", record_sql)
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+            self.assertEqual(set(statements), {"SELECT"})
+            self.assertEqual(transport.call_count, 2)
+            requests = [call.args[0] for call in transport.call_args_list]
+            self.assertEqual([request.full_url for request in requests],
+                             [ORDERS + "/" + DIAGNOSTIC_EXCHANGE_ID, ORDERS.rsplit("/", 1)[0] + "/trades"])
+            self.assertTrue(all(req.get_method() == "GET" and req.data is None for req in requests))
+            self.assertNotIn("PRIVATE-", response.text)
+            self.assertNotIn("UNRELATED", response.text)
+            self.assertNotIn(KEY, response.text)
+            fields = response.json()["trade"]["fields"]
+            self.assertEqual(fields["fee"]["fields"]["amount"]["value"], "0.0000000535400")
+            self.assertEqual(fields["debited"]["fields"]["amount"]["value"], "3995.192010300000")
+            self.assertEqual(fields["credited_amount"], {"type": "null", "value": None})
+            self.assertNotIn("credited_currency", fields)
+
+            for rows, expected in (
+                ([], 404),
+                ([match, match], 409),
+                ([{**match, "order_id": "wrong"}], 409),
+                ([{"id": "49993995"}], 409),
+                ([{**match, "side": "sell"}], 409),
+                ({"trades": [match]}, 502),
+            ):
+                with self.subTest(expected=expected, rows=rows):
+                    upstream.read.side_effect = [envelope(order), envelope(rows)]
+                    self.assertEqual(client.post(path, headers=headers).status_code, expected)
+
+            upstream.read.side_effect = [envelope({**order, "trades": []})]
+            transport.reset_mock()
+            self.assertEqual(client.post(path, headers=headers).status_code, 409)
+            self.assertEqual(transport.call_count, 1)
+            order_response = transport.return_value
+            upstream.read.side_effect = [envelope(order)]
+            transport.side_effect = [order_response, HTTPError("https://example.invalid", 500, "PRIVATE", None, None)]
+            failed = client.post(path, headers=headers)
+            self.assertEqual(failed.status_code, 502)
+            self.assertEqual(failed.json()["detail"]["category"], "overloaded")
+            self.assertNotIn("PRIVATE", failed.text)
+            with Session(self.engine) as session:
+                self.assertEqual(session.get(LiveOrder, DIAGNOSTIC_CLAIM_ID).state, "unknown")
+                self.assertIsNone(session.get(LivePosition, (1, 1)))
+                self.assertEqual(session.scalars(select(LiveExecution)).all(), [])
 
     def test_temporary_order_detail_get_is_owner_only_scoped_read_only_and_sanitized(self):
         self.configure(False)
