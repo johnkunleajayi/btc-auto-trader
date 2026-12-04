@@ -3,17 +3,23 @@ import { useState } from 'react'
 export type LiveStatus = {
   enabled: boolean
   stopped: boolean
-  mode: "disabled" | "stopped" | "active"
+  mode: "disabled" | "stopped" | "active" | "recovering" | "degraded"
   authorized_capital_ngn: string
   slot_budget_ngn: string
   activation_blockers: string[]
   estimated_fee_percent?: string
   last_order_error?: string | null
+  last_order_error_category?: string | null
+  reserved_capital_ngn?: string
+  available_capital_ngn?: string
+  last_quidax_sync_at?: string | null
+  recovery?: { outcome: string; candidate_id?: string | null; executed_quantity?: string | null; order_id?: string } | null
   position_limit?: number
   btc_held?: string
   committed_capital_ngn?: string
   realized_profit_ngn?: string
   last_live_schedule_slot?: string | null
+  last_schedule_check?: { scheduled_at: string; checked_at: string; last_success_at?: string | null; paper_result: string; live_result: string } | null
   positions: { slot: number; quantity: string; cost: string; average_entry_ngn?: string | null;
     indicative_sell_target_ngn?: string | null }[]
   orders: { id: string; exchange_id: string | null; slot: number; side: string; state: string;
@@ -23,7 +29,7 @@ export type LiveStatus = {
 export const orderErrors: Record<string, string> = {
   order_unauthorized: 'Quidax rejected the API credential (401). Verify or replace the saved key before reactivating.',
   order_forbidden: 'Quidax denied the order (403). Check BTC/NGN order permission and the key IP policy before reactivating.',
-  submission_uncertain: 'Submission outcome is uncertain. Check Quidax for the exact order before reconciling.',
+  submission_uncertain: 'Submission outcome is uncertain. The bot is checking Quidax history without retrying the order.',
   fee_unverified: 'Quidax did not provide a verifiable NGN fee for each fill. Trading is stopped pending reconciliation.',
   reconciliation_blocked: 'Quidax settlement could not be verified. Check the exchange order and fills.',
   reconciled_over_reserve: 'Actual buy cost exceeded its estimated reserve. Review the fees and capital before reactivating.',
@@ -87,6 +93,7 @@ export default function LiveTrading({ csrf, status, refresh }: {
             claim_id: unresolved.id, exchange_id: orderId.trim(), confirmation: recovery,
           })
         }}>
+          {status.recovery?.candidate_id && <p>Possible Quidax order {status.recovery.candidate_id}. Confirm its identity before using it.</p>}
           <label htmlFor="live-recovery-id">Verified terminal Quidax order ID for slot {unresolved.slot}</label>
           <input id="live-recovery-id" value={orderId} onChange={event => setOrderId(event.target.value)}
             required maxLength={128} autoComplete="off" disabled={busy} />

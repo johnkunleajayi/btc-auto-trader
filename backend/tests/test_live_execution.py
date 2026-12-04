@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.exchange import OrderBook
@@ -14,8 +15,8 @@ from app.exchange_accounts import credential_cipher, seal
 from app.live_execution import LiveTrader, plan_order
 from app.live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
 from app.live_rules import TradingRules
-from app.models import ExchangeAccount, TradingSettings, User
-from app.quidax_orders import Fill, QuidaxOrders, UncertainOrder
+from app.models import ExchangeAccount, PaperSchedule, TradingSettings, User
+from app.quidax_orders import Fill, OpenOrder, QuidaxOrders, UncertainOrder
 import test_owner
 
 D = Decimal
@@ -189,10 +190,64 @@ class TradingTests(TestCase):
             self.assertEqual(client.post("/api/paper/tick", headers=headers).json()["status"], "duplicate_or_old")
             cycle.assert_called_once_with(int(self.now.timestamp()), book(self.now))
 
+    def test_retry_after_paper_commit_runs_live_once(self):
+        self.configure(True)
+        self.settings.cron_secret = type(self.settings.cron_secret)("test-schedule")
+        headers = {"Authorization": "Bearer test-schedule", "ce-vssschedulename": "paper-trading",
+                   "ce-vssscheduledat": self.now.isoformat()}
+        with self.client() as client, patch("app.exchange.QuidaxMarketData.order_book", return_value=book(self.now)):
+            with patch("app.live_execution.LiveTrader.cycle", side_effect=OperationalError("hidden SQL", {}, Exception())):
+                self.assertEqual(client.post("/api/paper/tick", headers=headers).status_code, 503)
+            with patch("app.live_execution.LiveTrader.cycle", autospec=True, side_effect=LiveTrader.cycle) as cycle:
+                replay = client.post("/api/paper/tick", headers=headers)
+                self.assertEqual(replay.json(), {"status": "duplicate_or_old", "live": "no_signal"})
+                self.assertEqual(client.post("/api/paper/tick", headers=headers).json(), {"status": "duplicate_or_old"})
+                cycle.assert_called_once()
+
+    def test_delayed_schedule_records_live_outcome_and_keeps_paper_slot(self):
+        self.configure(True)
+        scheduled_at = self.now
+        self.now += timedelta(minutes=13, seconds=29)
+        self.settings.cron_secret = type(self.settings.cron_secret)("test-schedule")
+        headers = {"Authorization": "Bearer test-schedule", "ce-vssschedulename": "paper-trading",
+                   "ce-vssscheduledat": scheduled_at.isoformat()}
+        with self.client() as client, patch("app.exchange.QuidaxMarketData.order_book", return_value=book(self.now)), patch(
+            "app.quidax_orders.QuidaxOrders.submit"
+        ) as submit:
+            self.assertEqual(client.post("/api/paper/tick", headers=headers).json(),
+                             {"status": "processed", "live": "no_signal"})
+            self.login(client)
+            check = client.get(ROOT).json()["last_schedule_check"]
+            self.assertEqual(check["scheduled_at"], scheduled_at.isoformat())
+            self.assertEqual(check["checked_at"], self.now.isoformat())
+            self.assertEqual(check["live_result"], "no_signal")
+            self.assertEqual(check["paper_result"], "processed")
+            with Session(self.engine) as session:
+                self.assertEqual(session.get(PaperSchedule, 1).last_slot, int(scheduled_at.timestamp()))
+            submit.assert_not_called()
+
+    def test_live_database_failure_is_visible_after_paper_succeeds(self):
+        self.configure(True)
+        self.settings.cron_secret = type(self.settings.cron_secret)("test-schedule")
+        headers = {"Authorization": "Bearer test-schedule", "ce-vssschedulename": "paper-trading",
+                   "ce-vssscheduledat": self.now.isoformat()}
+        with self.client() as client, patch("app.exchange.QuidaxMarketData.order_book", return_value=book(self.now)), patch(
+            "app.live_execution.LiveTrader.cycle", side_effect=OperationalError("hidden SQL", {}, Exception())
+        ):
+            response = client.post("/api/paper/tick", headers=headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("hidden SQL", response.text)
+            self.login(client)
+            check = client.get(ROOT).json()["last_schedule_check"]
+            self.assertEqual(check["live_result"], "database_unavailable")
+            self.assertEqual(check["paper_result"], "processed")
+            self.assertEqual(client.get("/api/exchange/readiness").json()["last_dry_run"], None)
+
     def test_scheduler_claim_fills_exit_and_ambiguous_submission(self):
         self.configure(True)
         orders = Mock()
         orders.submit.return_value = "exchange-1"
+        orders.find_candidate.return_value = "possible-only"
         trader = LiveTrader(self.engine, self.settings, lambda: self.now, orders=orders)
 
         def tick(midpoint):
@@ -233,9 +288,46 @@ class TradingTests(TestCase):
             self.assertEqual(next_tick(102000000), "submission_uncertain")
             self.assertEqual(next_tick(102000000), "reconciliation_blocked")
             self.assertEqual(orders.submit.call_count, 2)
+            orders.find_candidate.assert_called_once()
             with Session(self.engine) as session:
                 self.assertTrue(session.get(LiveAccount, 1).stopped)
                 self.assertEqual(len(session.scalars(select(LiveExecution)).all()), 1)
+
+    def test_transient_reconciliation_recovers_after_restart_and_respects_stop(self):
+        for owner_stopped in (False, True):
+            with self.subTest(owner_stopped=owner_stopped):
+                if owner_stopped:
+                    self.doCleanups()
+                    self.setUp()
+                self.configure(True)
+                with Session(self.engine) as session, session.begin():
+                    session.add(LiveOrder(id=str(uuid4()), user_id=1, slot=1, side="buy", state="submitted",
+                                          exchange_id="verified-id", schedule_slot=int(self.now.timestamp()),
+                                          quantity=D(".00002"), limit_price=D(100000000), reserve=D(2003),
+                                          net_target_percent=D(".35"), fee_rate=D(".001"), created_at=self.now))
+                orders = Mock()
+                orders.terminal_fills.side_effect = [
+                    UncertainOrder(category="rate_limited"),
+                    OpenOrder("partial_active", D(".00001")),
+                    [Fill("verified-fill", D(".00001"), D(1000), D(1))],
+                ]
+                trader = LiveTrader(self.engine, self.settings, lambda: self.now, orders=orders)
+                self.assertEqual(trader.cycle(int(self.now.timestamp()), None), "reconciliation_blocked")
+                restarted = LiveTrader(self.engine, self.settings, lambda: self.now, orders=orders)
+                self.assertEqual(restarted.cycle(int(self.now.timestamp()), None), "recovery_backoff")
+                self.now += timedelta(minutes=15)
+                self.assertEqual(restarted.cycle(int(self.now.timestamp()), None), "open_at_exchange")
+                with Session(self.engine) as session, session.begin():
+                    if owner_stopped:
+                        state = session.get(LiveAccount, 1)
+                        state.enabled, state.stopped = False, True
+                self.now += timedelta(minutes=15)
+                self.assertEqual(restarted.cycle(int(self.now.timestamp()), None), "reconciled")
+                with Session(self.engine) as session:
+                    self.assertEqual(session.get(LiveAccount, 1).enabled, not owner_stopped)
+                    self.assertEqual(session.get(LiveAccount, 1).stopped, owner_stopped)
+                    self.assertEqual(session.get(LivePosition, (1, 1)).cost, D(1001))
+                orders.submit.assert_not_called()
 
     def test_terminal_sell_records_actual_fees_and_realized_trade(self):
         self.configure(True)
@@ -269,14 +361,39 @@ class TradingTests(TestCase):
         position = SimpleNamespace(slot=1, cost=D("19000"), quantity=D("0.00019"),
                                    net_target_percent=D("0.35"))
         current = book(datetime.now(UTC))
-        self.assertIsNone(plan_order([position], RULES, current, BALANCES, D(20000), D("0.001"), strategy, True))
+        self.assertIsNone(plan_order([position], RULES, current, BALANCES, D(20000), D("0.001"), strategy, True, self.settings.max_spread_percent))
         self.assertIsNone(plan_order([], RULES, current, {**BALANCES, "ngn_available": "1000"},
-                                     D(20000), D("0.001"), strategy, True))
+                                     D(20000), D("0.001"), strategy, True, self.settings.max_spread_percent))
         self.assertEqual(plan_order([position], RULES, book(current.time, 102000000), BALANCES,
-                                    D(20000), D("0.001"), strategy, False)[1], "sell")
+                                    D(20000), D("0.001"), strategy, False, self.settings.max_spread_percent)[1], "sell")
 
 
 class AdapterTests(TestCase):
+    def test_read_only_retry_never_retries_a_submission(self):
+        adapter = QuidaxOrders()
+        for data, count in ((None, 2), (b"order", 1)):
+            with patch.object(adapter, "_request", side_effect=UncertainOrder(category="network")) as request, patch(
+                "app.quidax_orders.sleep"
+            ):
+                with self.assertRaises(UncertainOrder):
+                    adapter.request(KEY, "https://example.invalid", data)
+                self.assertEqual(request.call_count, count)
+
+    def test_history_candidate_requires_exact_economics_and_time(self):
+        adapter = QuidaxOrders()
+        now = datetime(2026, 12, 4, 1, 13, tzinfo=UTC)
+        order = SimpleNamespace(side="buy", quantity=D(".00005179"), limit_price=D(77152267), created_at=now)
+        row = {"id": "candidate", "created_at": now.isoformat(), "market": {"id": "btcngn"},
+               "side": "buy", "order_type": "limit",
+               "origin_volume": {"unit": "BTC", "amount": ".00005179"},
+               "price": {"unit": "NGN", "amount": "77152267"}}
+        with patch.object(adapter, "request", return_value=[row]) as read:
+            self.assertEqual(adapter.find_candidate(KEY, order, 0), "candidate")
+            self.assertEqual(len(read.call_args.args), 2)
+            self.assertIn("state=wait", read.call_args.args[1])
+            read.return_value.append({**row, "id": "another"})
+            self.assertIsNone(adapter.find_candidate(KEY, order, 0))
+
     def test_submission_fields_and_terminal_fee_validation(self):
         adapter = QuidaxOrders()
         order = SimpleNamespace(side="buy", quantity=D(".00002"), limit_price=D("100000000"),

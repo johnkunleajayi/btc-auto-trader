@@ -302,7 +302,7 @@ function App() {
   const [liveChecked, setLiveChecked] = useState(false)
   const [selectedView, setSelectedView] = useState<'paper' | 'live'>()
   const ownerSession = status?.csrf_token
-  const defaultView = liveStatus && (liveStatus.mode === 'active'
+  const defaultView = liveStatus && (['active', 'recovering', 'degraded'].includes(liveStatus.mode)
     || liveStatus.last_live_schedule_slot || liveStatus.orders.length > 0 || liveStatus.positions.length > 0)
     ? 'live' : 'paper'
   const view = selectedView ?? defaultView
@@ -334,6 +334,33 @@ function App() {
       controller.abort()
     }
   }, [ownerSession])
+
+  useEffect(() => {
+    if (!ownerSession || view !== 'live') return
+    const controller = new AbortController()
+    let timer: number | undefined
+    function queueRefresh() {
+      const period = 15 * 60_000
+      const elapsed = Date.now() % period
+      // Poll near the beginning and end of a scheduling window while Live is visible.
+      const offsets = [30_000, 14 * 60_000, period + 30_000]
+      const next = offsets.find(offset => offset > elapsed) ?? period + 30_000
+      timer = window.setTimeout(() => {
+        if (!document.hidden) void refreshLive(controller.signal).catch(() => {})
+        queueRefresh()
+      }, next - elapsed)
+    }
+    function onVisibility() {
+      if (!document.hidden) void refreshLive(controller.signal).catch(() => {})
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    queueRefresh()
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [ownerSession, view])
 
   useEffect(() => {
     let stopped = false

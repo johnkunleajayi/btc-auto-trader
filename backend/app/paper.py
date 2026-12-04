@@ -47,6 +47,17 @@ def recovery_signal(prices: list[Decimal], dip: Decimal, recovery: Decimal) -> b
     return low is not None and prices[-1] >= low * (1 + recovery)
 
 
+def entry_signal(samples, strategy):
+    return len(samples) >= 3 and recovery_signal(
+        [Decimal(sample[1]) for sample in samples], strategy.pullback_percent / 100,
+        strategy.recovery_percent / 100,
+    )
+
+
+def entry_cost_acceptable(book, fee_rate):
+    return book.spread / book.midpoint + 2 * fee_rate <= Decimal("0.015")
+
+
 def buy_fill(asks: tuple[Level, ...], gross_limit: Decimal) -> tuple[Decimal, Decimal] | None:
     quantity = cost = ZERO
     for price, available in asks:
@@ -102,6 +113,11 @@ class PaperLedger:
             state = self._locked_state(session)
             gap_ms = (2 * self.settings.lookback_poll_seconds + 5) * 1000
             return self._apply_book(session, state, book, gap_ms, self.settings.trading_capital_ngn)
+
+    def is_current_schedule_slot(self, slot):
+        with Session(self.engine) as session:
+            record = session.get(PaperSchedule, self.user_id)
+            return bool(record and record.last_slot == slot)
 
     def scheduled_tick(self, slot: int, fetch_book: Callable[[], OrderBook]) -> str:
         # Lock before fetching so concurrent deliveries cannot run the cycle in parallel.
@@ -185,12 +201,9 @@ class PaperLedger:
         if controls and controls.buying:
             if len(samples) < 3:
                 buying = "insufficient_observations"
-            elif not recovery_signal(
-                [Decimal(sample[1]) for sample in samples],
-                controls.pullback_percent / 100, controls.recovery_percent / 100,
-            ):
+            elif not entry_signal(samples, controls):
                 buying = "awaiting_pullback_or_recovery"
-            elif book.spread / book.midpoint + 2 * fee_rate > Decimal("0.015"):
+            elif not entry_cost_acceptable(book, fee_rate):
                 buying = "execution_cost_too_high"
             else:
                 buying = self._buy(

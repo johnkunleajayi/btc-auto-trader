@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -121,6 +122,20 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
     def health():
         return {"status": "ok", "mode": settings.trading_mode}
 
+    schedule_log = logging.getLogger("uvicorn.error")
+
+    def record_schedule(slot, paper_result, live_result):
+        try:
+            live_trader.record_schedule(slot, paper_result, live_result)
+        except SQLAlchemyError:
+            schedule_log.warning("trading schedule diagnostic write failed slot=%s", slot)
+        log = schedule_log.warning if live_result in {
+            "paper_failed", "database_unavailable", "evaluation_failed", "exchange_unavailable",
+            "unsuitable_quote", "strategy_unavailable", "account_unverified", "submission_uncertain",
+            "reconciliation_blocked", "fee_unverified", "order_rejected",
+        } else schedule_log.info
+        log("trading schedule completed slot=%s paper=%s live=%s", slot, paper_result, live_result)
+
     @app.post("/api/paper/tick", include_in_schema=False)
     def scheduled_tick(request: Request):
         secret = settings.cron_secret.get_secret_value()
@@ -144,6 +159,7 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
             return {"status": "expired"}
         if ledger is None:
             raise HTTPException(503, "Paper database unavailable")
+        schedule_log.info("trading schedule received slot=%s", slot)
         book = None
 
         def scheduled_book():
@@ -154,15 +170,35 @@ def create_app(settings: Settings | None = None, *, exchange=None, clock=lambda:
         try:
             result = ledger.scheduled_tick(slot, scheduled_book)
         except SQLAlchemyError:
+            record_schedule(slot, "database_unavailable", "paper_failed")
             raise HTTPException(503, "Paper database unavailable") from None
+        except Exception:
+            record_schedule(slot, "evaluation_failed", "paper_failed")
+            raise HTTPException(500, "Paper evaluation failed") from None
         live_result = None
-        if result not in {"duplicate_or_old", "expired"}:
+        retry_live = False
+        if result == "duplicate_or_old":
+            try:
+                retry_live = ledger.is_current_schedule_slot(slot) and live_trader.needs_schedule_retry(slot)
+                if retry_live:
+                    try:
+                        scheduled_book()
+                    except MarketDataError:
+                        book = None
+            except SQLAlchemyError:
+                raise HTTPException(503, "Could not inspect the live scheduler retry checkpoint") from None
+        if retry_live or result not in {"duplicate_or_old", "expired"}:
             try:
                 live_result = live_trader.cycle(slot, book)
             except SQLAlchemyError:
                 live_result = "database_unavailable"
+            except Exception:
+                live_result = "evaluation_failed"
+            record_schedule(slot, result, live_result)
         if result == "market_unavailable":
             raise HTTPException(503, "Fresh Quidax depth unavailable")
+        if live_result in {"database_unavailable", "evaluation_failed"}:
+            raise HTTPException(503, {"paper": result, "live": live_result})
         return {"status": result, "live": live_result} if live_result not in {None, "disabled"} else {"status": result}
 
     @app.get("/api/status")
