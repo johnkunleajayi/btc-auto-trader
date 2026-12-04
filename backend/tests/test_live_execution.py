@@ -1,3 +1,4 @@
+import json
 from base64 import b64encode
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,7 +17,7 @@ from app.live_execution import LiveTrader, plan_order
 from app.live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
 from app.live_rules import TradingRules
 from app.models import ExchangeAccount, LiveReadinessEvent, PaperSchedule, TradingSettings, User
-from app.quidax_orders import Fill, OpenOrder, QuidaxOrders, UncertainOrder
+from app.quidax_orders import ORDERS, Fill, OpenOrder, QuidaxOrders, UncertainOrder
 from app.slot1_incident import ACTIVATION_OVERRIDE_EVENT, ADMIN_EVENT, AUDIT, INCIDENT_CLAIM_ID, PRICE, QUANTITY
 import test_owner
 
@@ -418,6 +419,136 @@ class TradingTests(TestCase):
             with Session(self.engine) as session:
                 self.assertTrue(session.get(LiveAccount, 1).stopped)
                 self.assertEqual(len(session.scalars(select(LiveExecution)).all()), 1)
+
+    def test_actual_parser_reconciles_pending_partial_and_terminal_then_sells_with_buying_paused(self):
+        self.configure(True)
+        self.settings.live_order_timeout_minutes = 120
+        buy_id = str(uuid4())
+        quantity = D("0.00002")
+
+        def money(unit, number):
+            return {"unit": unit, "amount": str(number)}
+
+        def detail(exchange_id, side, status, executed, price, trade_id):
+            rows = []
+            if status == "done":
+                rows.append({"id": trade_id, "market": {"id": "btcngn"},
+                             "volume": money("BTC", executed), "price": money("NGN", price),
+                             "total": money("NGN", D(price) * executed), "fee": money("NGN", "2")})
+            return {"id": exchange_id, "market": {"id": "btcngn"}, "side": side, "status": status,
+                    "origin_volume": money("BTC", quantity), "price": money("NGN", price),
+                    "executed_volume": money("BTC", executed), "trades_count": str(len(rows)), "trades": rows}
+
+        with Session(self.engine) as session, session.begin():
+            session.get(LiveAccount, 1).buying = False
+            session.add(LiveOrder(id=buy_id, user_id=1, slot=1, side="buy", state="unknown",
+                                  exchange_id="accepted-buy", schedule_slot=1, quantity=quantity,
+                                  limit_price=D(100000000), reserve=D(2003), net_target_percent=D(".35"),
+                                  fee_rate=D(".001"), created_at=self.now))
+        existing_buy = [
+            UncertainOrder(category="not_found"),
+            detail("accepted-buy", "buy", "wait", D(0), 100000000, ""),
+            detail("accepted-buy", "buy", "partial_active", D(".00001"), 100000000, ""),
+            detail("accepted-buy", "buy", "done", quantity, 100000000, "buy-fill"),
+        ]
+        sell_price = None
+
+        def exchange(_key, url, data=None):
+            nonlocal sell_price
+            if url == ORDERS + "/accepted-buy":
+                self.assertIsNone(data)
+                result = existing_buy.pop(0)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            if url == ORDERS:
+                fields = json.loads(data)
+                self.assertEqual(fields["side"], "sell")
+                sell_price = D(fields["price"])
+                return {"id": "accepted-sell", "status": "wait"}
+            self.assertEqual(url, ORDERS + "/accepted-sell")
+            self.assertIsNone(data)
+            return detail("accepted-sell", "sell", "done", quantity, sell_price, "sell-fill")
+
+        adapter = QuidaxOrders()
+        with patch.object(adapter, "request", side_effect=exchange) as transport, patch(
+            "app.live_execution.fetch_trading_rules", return_value=RULES
+        ), patch("app.live_execution.fetch_balances", return_value=BALANCES):
+            trader = LiveTrader(self.engine, self.settings, lambda: self.now, orders=adapter)
+
+            def run(advance=False):
+                if advance:
+                    self.now += timedelta(minutes=15)
+                return trader.cycle(int(self.now.timestamp()), book(self.now, 102000000))
+
+            self.assertEqual(run(), "reconciliation_blocked")
+            self.assertEqual(run(), "recovery_backoff")
+            self.assertEqual(run(True), "open_at_exchange")
+            self.assertEqual(run(True), "open_at_exchange")
+            with Session(self.engine) as session:
+                self.assertIsNone(session.get(LivePosition, (1, 1)))
+                self.assertEqual(session.get(LiveOrder, buy_id).state, "submitted")
+            self.assertEqual(run(True), "reconciled")
+            self.assertEqual(run(), "duplicate")
+            with Session(self.engine) as session, session.begin():
+                position = session.get(LivePosition, (1, 1))
+                self.assertEqual((position.quantity, position.cost), (quantity, D(2002)))
+                self.assertFalse(trader.settle(session, session.get(LiveOrder, buy_id),
+                                               [Fill("buy-fill", quantity, D(2000), D(2))]))
+                with self.assertRaises(UncertainOrder):
+                    trader.settle(session, session.get(LiveOrder, buy_id),
+                                  [Fill("buy-fill", quantity, D(2000), D(3))])
+            self.assertEqual(run(True), "submitted")
+            self.assertEqual(run(True), "reconciled")
+            self.assertEqual(run(), "duplicate")
+        self.assertEqual(sum(len(call.args) == 3 for call in transport.call_args_list), 1)
+        with Session(self.engine) as session:
+            self.assertIsNone(session.get(LivePosition, (1, 1)))
+            self.assertEqual(len(session.scalars(select(LiveExecution)).all()), 2)
+            sell = session.scalar(select(LiveOrder).where(LiveOrder.side == "sell"))
+            self.assertEqual(sell.realized_profit.quantize(D(".01")), D("36.00"))
+
+    def test_ambiguous_submission_is_sent_once_but_read_has_a_bounded_retry(self):
+        adapter = QuidaxOrders()
+        claim = SimpleNamespace(side="buy", quantity=D(".00002"), limit_price=D(100000000))
+        with patch.object(adapter, "_request", side_effect=UncertainOrder(category="network")) as transport:
+            with self.assertRaises(UncertainOrder):
+                adapter.submit(KEY, claim)
+            self.assertEqual(transport.call_count, 1)
+            self.assertIsNotNone(transport.call_args.args[2])
+        with patch.object(adapter, "_request", side_effect=[
+            UncertainOrder(category="network"), {"id": "accepted"},
+        ]) as transport, patch("app.quidax_orders.sleep"):
+            self.assertEqual(adapter.request(KEY, ORDERS + "/accepted"), {"id": "accepted"})
+            self.assertEqual(transport.call_count, 2)
+            self.assertTrue(all(action.args[2] is None for action in transport.call_args_list))
+
+    def test_normalizer_reports_safe_field_for_incomplete_or_conflicting_evidence(self):
+        adapter = QuidaxOrders()
+        order = SimpleNamespace(exchange_id="accepted", side="buy", quantity=D(".00002"), limit_price=D(100000000))
+        volume = {"amount": ".00002", "unit": "BTC"}
+        price = {"amount": "100000000", "unit": "NGN"}
+        fill = {"id": "private-fill", "market": {"id": "btcngn"}, "volume": volume,
+                "price": price, "total": {"amount": "2000", "unit": "NGN"}}
+        data = {"id": "accepted", "market": {"id": "btcngn"}, "side": "buy", "status": "done",
+                "origin_volume": volume, "executed_volume": volume, "price": price, "trades_count": "1"}
+        cases = (
+            ({**data, "id": "private-id"}, "order_identity_mismatch", "id"),
+            (data, "fill_evidence_incomplete", "trades"),
+            ({**data, "trades": [fill]}, "fee_unverified", "trades.fee"),
+            ({**data, "trades": [{**fill, "total": {"amount": "1999", "unit": "NGN"}}]},
+             "fill_values_invalid", "trades.total"),
+            ({**data, "trades_count": "2", "trades": [dict(fill, fee={"amount": "2", "unit": "NGN"})] * 2},
+             "fill_values_invalid", "trades.id"),
+        )
+        for payload, category, field in cases:
+            with self.subTest(field=field), self.assertRaises(UncertainOrder) as error:
+                try:
+                    adapter.parse_terminal_fills(payload, order)
+                except UncertainOrder as exc:
+                    self.assertEqual((exc.category, exc.field), (category, field))
+                    self.assertNotIn("private", str(exc))
+                    raise
 
     def test_transient_reconciliation_recovers_after_restart_and_respects_stop(self):
         for owner_stopped in (False, True):

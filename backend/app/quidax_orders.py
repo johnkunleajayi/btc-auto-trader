@@ -3,7 +3,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, DecimalException
+from decimal import Decimal, DecimalException, localcontext
 from http.client import HTTPException
 from time import sleep
 from urllib.error import HTTPError
@@ -21,10 +21,11 @@ TERMINAL = {"done", "cancel", "expired", "partially_filled_before_cancelled", "r
 
 
 class UncertainOrder(Exception):
-    def __init__(self, message="Quidax order status is uncertain", *, category="unverified", retry_after=0):
+    def __init__(self, message="Quidax order status is uncertain", *, category="unverified", retry_after=0, field=None):
         super().__init__(message)
         self.category = category
         self.retry_after = retry_after
+        self.field = field
 
 
 def identifier(value):
@@ -34,7 +35,7 @@ def identifier(value):
 
 
 def amount(raw, unit):
-    if raw["unit"] != unit or isinstance(raw["amount"], bool):
+    if not isinstance(raw, dict) or raw.get("unit") != unit or type(raw.get("amount")) not in (str, int, Decimal):
         raise ValueError
     value = Decimal(str(raw["amount"]))
     if not value.is_finite() or not 0 <= value < Decimal("1e18") or value.as_tuple().exponent < -18:
@@ -75,12 +76,18 @@ class QuidaxOrders:
         })
         try:
             with build_opener(NoRedirect()).open(request, timeout=4) as response:
-                payload = json.loads(response.read(262144), parse_float=Decimal)
-            if payload["status"] != "success":
-                raise ValueError
-            rows = payload["data"]
+                raw = response.read(262145)
+            if len(raw) > 262144:
+                raise UncertainOrder(category="unexpected_response", field="body_size")
+            try:
+                payload = json.loads(raw, parse_float=Decimal)
+            except (ValueError, RecursionError):
+                raise UncertainOrder(category="unexpected_response", field="json") from None
+            if not isinstance(payload, dict) or payload.get("status") != "success":
+                raise UncertainOrder(category="unexpected_response", field="status")
+            rows = payload.get("data")
             if not isinstance(rows, (dict, list)):
-                raise ValueError
+                raise UncertainOrder(category="unexpected_response", field="data")
             return rows
         except HTTPError as error:
             status = error.code
@@ -106,9 +113,10 @@ class QuidaxOrders:
             "volume": format(order.quantity.normalize(), "f"),
         }).encode()
         response = self.request(key, ORDERS, payload)
-        if not isinstance(response, dict):
-            raise UncertainOrder(category="unexpected_response")
-        return identifier(response.get("id"))
+        try:
+            return identifier(response["id"])
+        except (KeyError, TypeError, UncertainOrder):
+            raise UncertainOrder(category="acknowledgement_unverified", field="id") from None
 
     def find_candidate(self, key, order, scan_index):
         """Search one documented state per invocation. A match is a lead only."""
@@ -142,57 +150,88 @@ class QuidaxOrders:
         return self.parse_terminal_fills(data, order, recovery_at=recovery_at)
 
     def parse_terminal_fills(self, data, order, *, recovery_at=None):
+        """Normalize one authenticated order-detail response before touching the ledger."""
         expected_id = identifier(order.exchange_id)
+        category, field = "order_identity_mismatch", "id"
         try:
-            if (data["id"] != expected_id or data["market"]["id"] != "btcngn"
-                    or data["side"] != order.side or amount(data["origin_volume"], "BTC") != order.quantity
-                    or amount(data["price"], "NGN") != order.limit_price):
+            if data["id"] != expected_id:
+                raise ValueError
+            field = "market.id"
+            if data["market"]["id"] != "btcngn":
+                raise ValueError
+            field = "side"
+            if data["side"] != order.side:
+                raise ValueError
+            field = "origin_volume"
+            if amount(data["origin_volume"], "BTC") != order.quantity:
+                raise ValueError
+            field = "price"
+            if amount(data["price"], "NGN") != order.limit_price:
                 raise ValueError
             if recovery_at is not None:
-                created = datetime.fromisoformat(data["created_at"].replace("Z", "+00:00"))
+                field = "created_at"
+                created = datetime.fromisoformat(data[field].replace("Z", "+00:00"))
                 claimed = order.created_at
                 if claimed.tzinfo is None:
                     claimed = claimed.replace(tzinfo=UTC)
                 latest = min(recovery_at, claimed + timedelta(seconds=60))
                 if created.tzinfo is None or not claimed - timedelta(seconds=5) <= created <= latest:
                     raise ValueError
-            status = data["status"]
-            if status in ACTIVE:
-                executed = amount(data["executed_volume"], "BTC")
-                if executed > order.quantity:
-                    raise ValueError
-                return OpenOrder(status, executed)
-            if status not in TERMINAL:
+
+            category, field = "order_status_invalid", "status"
+            status = data[field]
+            if status not in ACTIVE and status not in TERMINAL:
                 raise ValueError
-            executed = amount(data["executed_volume"], "BTC")
+            category, field = "execution_volume_invalid", "executed_volume"
+            executed = amount(data[field], "BTC")
             if executed > order.quantity or (status == "done" and executed != order.quantity):
                 raise ValueError
-            rows = data.get("trades", []) if not executed else data["trades"]
-            count = data["trades_count"]
+            if status in ACTIVE:
+                return OpenOrder(status, executed)
+
+            category, field = "fill_evidence_incomplete", "trades"
+            rows = data.get(field, []) if not executed else data[field]
+            if not isinstance(rows, list):
+                raise ValueError
+            field = "trades_count"
+            count = data[field]
             if isinstance(count, str) and re.fullmatch(r"[0-9]{1,8}", count):
                 count = int(count)
-            if not isinstance(rows, list) or type(count) is not int or len(rows) != count:
+            if type(count) is not int or len(rows) != count:
                 raise ValueError
+
             fills = []
-            for row in rows:
-                if row["market"]["id"] != "btcngn":
-                    raise ValueError
-                quantity = amount(row["volume"], "BTC")
-                gross = amount(row["total"], "NGN")
-                price = amount(row["price"], "NGN")
-                if (not quantity or not gross or price <= 0
-                        or (order.side == "buy" and price > order.limit_price)
-                        or (order.side == "sell" and price < order.limit_price)
-                        or gross != quantity * price):
-                    raise ValueError
-                # Require explicit, verified NGN fee per fill. Never infer an actual fee.
-                try:
+            seen = set()
+            with localcontext() as context:
+                context.prec = 64
+                for row in rows:
+                    category, field = "fill_values_invalid", "trades.id"
+                    fill_id = identifier(row["id"])
+                    if fill_id in seen:
+                        raise ValueError
+                    seen.add(fill_id)
+                    field = "trades.market.id"
+                    if row["market"]["id"] != "btcngn":
+                        raise ValueError
+                    field = "trades.volume"
+                    quantity = amount(row["volume"], "BTC")
+                    if quantity <= 0:
+                        raise ValueError
+                    field = "trades.price"
+                    price = amount(row["price"], "NGN")
+                    if (price <= 0 or (order.side == "buy" and price > order.limit_price)
+                            or (order.side == "sell" and price < order.limit_price)):
+                        raise ValueError
+                    field = "trades.total"
+                    gross = amount(row["total"], "NGN")
+                    if gross != quantity * price:
+                        raise ValueError
+                    category, field = "fee_unverified", "trades.fee"
                     fee = amount(row["fee"], "NGN")
-                except (KeyError, TypeError, ValueError, DecimalException):
-                    raise UncertainOrder("Verified NGN fill fee is unavailable", category="fee_unverified") from None
-                fills.append(Fill(identifier(row["id"]), quantity, gross, fee))
-            if len({fill.id for fill in fills}) != len(fills) or sum(fill.quantity for fill in fills) != executed:
-                raise ValueError
+                    fills.append(Fill(fill_id, quantity, gross, fee))
+                category, field = "fill_totals_mismatch", "executed_volume"
+                if sum(fill.quantity for fill in fills) != executed:
+                    raise ValueError
             return fills
-        except (AttributeError, KeyError, TypeError, ValueError, DecimalException):
-            raise UncertainOrder("Terminal fill or fee evidence is incomplete") from None
+        except (AttributeError, KeyError, TypeError, ValueError, DecimalException, UncertainOrder):
+            raise UncertainOrder(category=category, field=field) from None

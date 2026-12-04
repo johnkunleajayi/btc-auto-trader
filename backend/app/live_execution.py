@@ -216,7 +216,10 @@ class LiveTrader:
             order = session.scalar(pending_orders(OWNER_ID).order_by(LiveOrder.created_at).limit(1))
             account = session.get(ExchangeAccount, OWNER_ID)
             if order:
-                return self.reconcile(session, state, order, self.credential(account))
+                result = self.reconcile(session, state, order, self.credential(account))
+                if order.state == "settled":
+                    state.last_slot = max(state.last_slot, schedule_slot)
+                return result
             if not state.enabled or state.stopped or unresolved_slot1_exposure(session, OWNER_ID):
                 return "disabled"
             if schedule_slot <= state.last_slot:
@@ -295,7 +298,10 @@ class LiveTrader:
                 order.state = "abandoned"
                 return "abandoned"
             try:
-                order.exchange_id = self.orders.submit(key, order)
+                exchange_id = self.orders.submit(key, order)
+                if session.scalar(select(LiveOrder.id).where(LiveOrder.exchange_id == exchange_id)):
+                    raise UncertainOrder(category="duplicate_order_id", field="id")
+                order.exchange_id = exchange_id
             except UncertainOrder as error:
                 if error.category in {"unauthorized", "forbidden"}:
                     state.stopped = True
@@ -304,18 +310,20 @@ class LiveTrader:
                     return "order_rejected"
                 order.state = "unknown"
                 state.stopped = True
-                self.record_error(session, order, "submission_uncertain", category=error.category)
+                self.record_error(session, order, "submission_uncertain", category=error.category, field=error.field)
                 return "submission_uncertain"
             order.state = "submitted"
             return "submitted"
 
-    def record_error(self, session, order, code, *, category=None):
+    def record_error(self, session, order, code, *, category=None, field=None):
         event = session.get(LiveReadinessEvent, (order.user_id, LIVE_ORDER_ERROR))
         if event is None:
             event = LiveReadinessEvent(user_id=order.user_id, event_key=LIVE_ORDER_ERROR)
             session.add(event)
         event.created_at, event.outcome = self.clock(), code
         event.rules = {"order_id": order.id, "category": category}
+        if field is not None:
+            event.rules["field"] = field
 
     def reconcile(self, session, state, order, key):
         now = self.clock()
@@ -337,8 +345,9 @@ class LiveTrader:
         def defer(error, code):
             count = progress.get("attempts", 0) + 1
             delay = max(error.retry_after, min(2 ** min(count - 1, 5) * 60, 1800))
-            checkpoint(code, attempts=count, retry_at=(now + timedelta(seconds=delay)).timestamp())
-            self.record_error(session, order, code, category=error.category)
+            checkpoint(code, attempts=count, retry_at=(now + timedelta(seconds=delay)).timestamp(),
+                       error_category=error.category, error_field=error.field)
+            self.record_error(session, order, code, category=error.category, field=error.field)
             return code
 
         if progress.get("retry_at", 0) > now.timestamp():
@@ -361,6 +370,8 @@ class LiveTrader:
             fills = self.orders.terminal_fills(key, order)
             if fills is None or isinstance(fills, OpenOrder):
                 executed = str(fills.executed_quantity) if fills is not None else None
+                if fills is not None:
+                    order.state = "submitted"
                 age = now.timestamp() - datetime.fromisoformat(utc_string(order.created_at)).timestamp()
                 if (isinstance(fills, OpenOrder) and fills.status != "pending_cancel"
                         and age >= self.settings.live_order_timeout_minutes * 60
@@ -396,6 +407,24 @@ class LiveTrader:
         return "reconciled"
 
     def settle(self, session, order, fills):
+        executions = {fill.exchange_trade_id: (fill.quantity, fill.gross, fill.fee)
+                      for fill in session.scalars(select(LiveExecution).where(LiveExecution.order_id == order.id))}
+        incoming = {fill.id: (fill.quantity, fill.gross, fill.fee) for fill in fills}
+        if len(incoming) != len(fills):
+            raise UncertainOrder(category="duplicate_fill", field="trades.id")
+        if order.state == "settled":
+            if executions != incoming:
+                raise UncertainOrder(category="settlement_conflict", field="trades")
+            return order.side == "buy" and sum(fill.gross + fill.fee for fill in fills) > order.reserve
+        if executions or order.state not in PENDING:
+            raise UncertainOrder(category="settlement_conflict", field="trades")
+        if incoming and session.scalar(
+            select(LiveExecution.order_id).join(LiveOrder, LiveOrder.id == LiveExecution.order_id).where(
+                LiveOrder.user_id == order.user_id, LiveOrder.side == order.side,
+                LiveExecution.exchange_trade_id.in_(incoming),
+            ).limit(1)
+        ) is not None:
+            raise UncertainOrder(category="duplicate_fill", field="trades.id")
         quantity = sum(fill.quantity for fill in fills)
         gross = sum(fill.gross for fill in fills)
         fee = sum(fill.fee for fill in fills)
@@ -403,12 +432,12 @@ class LiveTrader:
         if quantity:
             if order.side == "buy":
                 if position is not None:
-                    raise UncertainOrder("Buy position conflict")
+                    raise UncertainOrder(category="position_conflict", field="position")
                 session.add(LivePosition(user_id=order.user_id, slot=order.slot,
                                          quantity=quantity, cost=gross + fee,
                                          net_target_percent=order.net_target_percent))
             elif position is None or quantity > position.quantity or fee > gross:
-                raise UncertainOrder("Sell fills conflict with position")
+                raise UncertainOrder(category="position_conflict", field="position")
             else:
                 cost = position.cost if quantity == position.quantity else (
                     position.cost * quantity / position.quantity
@@ -600,6 +629,7 @@ def live_router(auth, trader):
                     "estimated_fee_percent": format((trader.estimated_fee_rate() * 100).normalize(), "f"),
                     "last_order_error": event.outcome if event else None,
                     "last_order_error_category": (event.rules or {}).get("category") if event else None,
+                    "last_order_error_field": (event.rules or {}).get("field") if event else None,
                     "authorized_capital_ngn": str(capital),
                     "slot_budget_ngn": str(slot_budget(capital)),
                     "enabled": bool(state and state.enabled), "stopped": not state or state.stopped or not state.enabled,
