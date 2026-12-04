@@ -7,7 +7,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -16,6 +16,7 @@ from app.exchange_accounts import credential_cipher, seal
 from app.live_execution import LiveTrader, plan_order
 from app.live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
 from app.live_rules import TradingRules
+from app.order_diagnostic import CLAIM_ID as DIAGNOSTIC_CLAIM_ID, EXCHANGE_ID as DIAGNOSTIC_EXCHANGE_ID
 from app.models import ExchangeAccount, LiveReadinessEvent, PaperSchedule, TradingSettings, User
 from app.quidax_orders import ORDERS, Fill, OpenOrder, QuidaxOrders, UncertainOrder
 from app.slot1_incident import ACTIVATION_OVERRIDE_EVENT, ADMIN_EVENT, AUDIT, INCIDENT_CLAIM_ID, PRICE, QUANTITY
@@ -145,6 +146,78 @@ class TradingTests(TestCase):
             self.assertEqual(response.status_code, 409)
             with Session(self.engine) as session:
                 self.assertIsNone(session.get(LiveReadinessEvent, (1, ACTIVATION_OVERRIDE_EVENT)))
+
+    def test_temporary_order_detail_get_is_owner_only_scoped_read_only_and_sanitized(self):
+        self.configure(False)
+        with Session(self.engine) as session, session.begin():
+            session.add(LiveOrder(
+                id=DIAGNOSTIC_CLAIM_ID, user_id=1, slot=1, side="buy", state="unknown",
+                exchange_id=DIAGNOSTIC_EXCHANGE_ID, schedule_slot=1, quantity=D(".00003"),
+                limit_price=D("80000000"), reserve=D("2500"),
+                net_target_percent=D(".35"), fee_rate=D(".001"), created_at=self.now,
+            ))
+        payload = (
+            '{"status":"success","data":{"id":"' + DIAGNOSTIC_EXCHANGE_ID + '",'
+            '"market":{"id":"btcngn","wallet_id":"PRIVATE-WALLET"},"status":"done",'
+            '"executed_volume":{"unit":"BTC","amount":3.0000E-5},"trades_count":1,'
+            '"user":{"email":"PRIVATE-EMAIL"},"trades":[{"id":"fill-test",'
+            '"price":{"unit":"NGN","amount":"80000000.000"},"volume":{"unit":"BTC","amount":"0.0000300"},'
+            '"total":null,"fee":{"amount":2.400,"unit":"NGN","wallet":"PRIVATE-WALLET"},'
+            '"funds":{"amount":2,"unit":"NGN"},"secret":"PRIVATE-SECRET"}]}}'
+        )
+        path = ROOT + "/incidents/" + DIAGNOSTIC_CLAIM_ID + "/order-detail"
+        with self.client() as client, patch("app.quidax_orders.build_opener") as opener:
+            self.assertEqual(client.post(path).status_code, 401)
+            self.login(client, email="trader@example.test")
+            self.assertEqual(client.post(path).status_code, 401)
+            self.login(client)
+            self.assertEqual(client.post(path).status_code, 403)
+            self.assertEqual(client.get(path).status_code, 405)
+            opener.assert_not_called()
+            headers = {"Origin": test_owner.ORIGIN, "X-CSRF-Token": client.get("/api/status").json()["csrf_token"]}
+            upstream = opener.return_value.open.return_value.__enter__.return_value
+            upstream.read.return_value = payload.encode()
+            statements = []
+
+            def record_sql(_conn, _cursor, statement, _parameters, _context, _many):
+                statements.append(statement.lstrip().split()[0].upper())
+
+            event.listen(self.engine, "before_cursor_execute", record_sql)
+            try:
+                with patch.object(LiveTrader, "reconcile") as reconcile, patch.object(LiveTrader, "settle") as settle:
+                    response = client.post(path + "?exchange_id=wrong-order", headers=headers)
+                    reconcile.assert_not_called()
+                    settle.assert_not_called()
+            finally:
+                event.remove(self.engine, "before_cursor_execute", record_sql)
+            self.assertTrue(statements)
+            self.assertEqual(set(statements), {"SELECT"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_method(), "GET")
+            self.assertIsNone(request.data)
+            self.assertEqual(request.full_url, ORDERS + "/" + DIAGNOSTIC_EXCHANGE_ID)
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            self.assertNotIn("PRIVATE-", response.text)
+            self.assertNotIn(KEY, response.text)
+            order = response.json()["order"]["fields"]
+            self.assertEqual(order["executed_volume"]["fields"]["amount"], {"type": "number", "value": "3.0000E-5"})
+            self.assertEqual(order["trades_count"], {"type": "number", "value": "1"})
+            fill = order["trades"]["items"][0]["fields"]
+            self.assertEqual(fill["price"]["fields"]["amount"], {"type": "string", "value": "80000000.000"})
+            self.assertEqual(fill["fee"]["fields"]["amount"], {"type": "number", "value": "2.400"})
+            self.assertEqual(fill["total"], {"type": "null", "value": None})
+            self.assertNotIn("market", fill)
+            upstream.read.return_value = payload.replace(DIAGNOSTIC_EXCHANGE_ID, "wrong-order").encode()
+            self.assertEqual(client.post(path, headers=headers).status_code, 502)
+            other = ROOT + "/incidents/" + str(uuid4()) + "/order-detail"
+            self.assertEqual(client.post(other, headers=headers).status_code, 404)
+            self.assertEqual(opener.return_value.open.call_count, 2)
+            with Session(self.engine) as session:
+                self.assertEqual(session.get(LiveOrder, DIAGNOSTIC_CLAIM_ID).state, "unknown")
+                self.assertIsNone(session.get(LivePosition, (1, 1)))
+                self.assertEqual(session.scalars(select(LiveExecution)).all(), [])
 
     def test_slot1_inspection_requires_owner_csrf_and_preserves_claim(self):
         self.configure(False)

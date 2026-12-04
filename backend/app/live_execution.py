@@ -16,6 +16,7 @@ from .exchange_accounts import credential_cipher, fields, slot_budget, unseal
 from .live_models import LiveAccount, LiveExecution, LiveOrder, LivePosition
 from .live_rules import MIN_CAPITAL, TAKER_FEE, fetch_trading_rules
 from .models import ExchangeAccount, LiveReadinessEvent, OWNER_EMAIL, OWNER_ID, TradingSettings, User
+from .order_diagnostic import CLAIM_ID as DIAGNOSTIC_CLAIM_ID, inspect_recorded_order
 from .paper import entry_cost_acceptable, entry_decision, minimum_net_proceeds
 from .quidax_orders import ORDER_SCAN_STATES, OpenOrder, QuidaxOrders, UncertainOrder
 from .quidax_wallet import WalletError, fetch_balances
@@ -784,6 +785,10 @@ def live_router(auth, trader):
             "possible_orders": review["possible_orders"], "possible_fills": review["possible_fills"],
             "wallets_stable": review["wallets_stable"], "wallets_unlocked": review["wallets_unlocked"],
         }
+
+    @router.post("/incidents/" + DIAGNOSTIC_CLAIM_ID + "/order-detail", include_in_schema=False)
+    def inspect_quidax_order_detail(request: Request):
+        return inspect_recorded_order(trader, auth.require(request, csrf=True))
 
     @router.post("/recover")
     async def recover_order(request: Request):

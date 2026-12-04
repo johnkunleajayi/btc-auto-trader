@@ -57,6 +57,10 @@ class OpenOrder:
     executed_quantity: Decimal
 
 
+class WireNumber(str):
+    """A JSON number token kept verbatim for the read-only diagnostic."""
+
+
 class QuidaxOrders:
     def request(self, key, url, data=None):
         # A POST is sent once. Only GET may be retried.
@@ -68,7 +72,10 @@ class QuidaxOrders:
         sleep(0.25)
         return self._request(key, url, None)
 
-    def _request(self, key, url, data):
+    def read_order_evidence(self, key, exchange_id):
+        return self._request(key, f"{ORDERS}/{identifier(exchange_id)}", None, preserve_numbers=True)
+
+    def _request(self, key, url, data, *, preserve_numbers=False):
         request = Request(url, data=data, headers={
             "Authorization": "Bearer " + key, "Accept": "application/json",
             "Content-Type": "application/json", "User-Agent": "BTC-Auto-Trader/0.2",
@@ -80,7 +87,10 @@ class QuidaxOrders:
             if len(raw) > 262144:
                 raise UncertainOrder(category="unexpected_response", field="body_size")
             try:
-                payload = json.loads(raw, parse_float=Decimal)
+                if preserve_numbers:
+                    payload = json.loads(raw, parse_int=WireNumber, parse_float=WireNumber)
+                else:
+                    payload = json.loads(raw, parse_float=Decimal)
             except (ValueError, RecursionError):
                 raise UncertainOrder(category="unexpected_response", field="json") from None
             if not isinstance(payload, dict) or payload.get("status") != "success":
